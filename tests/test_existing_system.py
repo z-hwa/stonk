@@ -1,0 +1,179 @@
+"""Unit tests for existing Stonk core, stores, server, and engines."""
+
+import importlib
+import os
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import MagicMock, patch
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from positions_store import (  # noqa: E402
+    LocalPositionsStore,
+    LocalWatchlistStore,
+    get_store,
+    get_watchlist_store,
+)
+
+
+def _has_module(name: str) -> bool:
+    try:
+        importlib.import_module(name)
+        return True
+    except ImportError:
+        return False
+
+
+class TestPositionsAndWatchlistStore(unittest.TestCase):
+    def test_local_positions_crud(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "_positions.json")
+            store = LocalPositionsStore(path)
+            self.assertEqual(store.load(), {})
+
+            store.add("nvda", 120.5, "2026-01-10")
+            data = store.load()
+            self.assertIn("NVDA", data)
+            self.assertEqual(data["NVDA"]["entry_price"], 120.5)
+            self.assertEqual(data["NVDA"]["entry_date"], "2026-01-10")
+
+            store.remove("NVDA")
+            self.assertEqual(store.load(), {})
+
+    def test_local_watchlist_crud(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "_watchlist.json")
+            wl = LocalWatchlistStore(path)
+            self.assertEqual(wl.load(), [])
+            wl.add("tsm")
+            wl.add("2330.tw")
+            wl.add("TSM")
+            self.assertEqual(wl.load(), ["2330.TW", "TSM"])
+            wl.remove("tsm")
+            self.assertEqual(wl.load(), ["2330.TW"])
+
+    def test_get_store_defaults_to_local(self):
+        with patch.dict(os.environ, {"POSITIONS_BACKEND": "local"}, clear=False):
+            self.assertIsInstance(get_store(), LocalPositionsStore)
+            self.assertIsInstance(get_watchlist_store(), LocalWatchlistStore)
+
+
+class TestLoggingAndDiscordCore(unittest.TestCase):
+    def test_daily_file_handler_idempotent(self):
+        from core.logging_utils import ensure_daily_file_handler, get_module_logger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logger = get_module_logger("test_daily_logger_unique")
+            logger.handlers.clear()
+            ensure_daily_file_handler(logger, "unit", base_dir=tmp)
+            ensure_daily_file_handler(logger, "unit", base_dir=tmp)
+            self.assertEqual(len(logger.handlers), 1)
+            for h in list(logger.handlers):
+                logger.removeHandler(h)
+                h.close()
+
+    def test_discord_chunking_and_empty_webhook(self):
+        # Provide lightweight requests stub if requests is not installed in bare test env
+        fake_requests = None
+        if not _has_module("requests"):
+            fake_requests = types.ModuleType("requests")
+            fake_requests.post = MagicMock()
+            sys.modules["requests"] = fake_requests
+        try:
+            from core.discord_client import _chunk_description, send_discord
+
+            chunks = _chunk_description("line\n" * 2000, limit=100)
+            self.assertGreater(len(chunks), 1)
+            self.assertTrue(all(len(c) <= 100 for c in chunks))
+            self.assertFalse(send_discord("", "title", "desc"))
+        finally:
+            if fake_requests is not None:
+                sys.modules.pop("requests", None)
+
+
+@unittest.skipUnless(
+    _has_module("pandas") and _has_module("numpy") and _has_module("yfinance") and _has_module("dotenv"),
+    "requires pandas, numpy, yfinance, python-dotenv",
+)
+class TestEnginesWithMarketDeps(unittest.TestCase):
+    def _make_ohlcv(self, n=260, start_price=100.0, step=0.2):
+        import numpy as np
+        import pandas as pd
+
+        dates = pd.date_range("2025-01-01", periods=n, freq="B")
+        close = pd.Series([start_price + i * step for i in range(n)], index=dates)
+        df = pd.DataFrame(
+            {
+                "Open": close * 0.995,
+                "High": close * 1.01,
+                "Low": close * 0.99,
+                "Close": close,
+                "Volume": np.full(n, 1_000_000.0),
+            },
+            index=dates,
+        )
+        return df
+
+    def test_indicators_and_profit_taking(self):
+        from core.indicators import calc_atr, calc_bollinger, calc_macd, calc_rsi
+        from profit_taking_engine import ProfitTakingEngine
+
+        df = self._make_ohlcv()
+        rsi = calc_rsi(df["Close"])
+        self.assertGreater(float(rsi.iloc[-1]), 70.0)
+        macd, sig = calc_macd(df["Close"])
+        self.assertEqual(len(macd), len(sig))
+        up, mid, lo = calc_bollinger(df["Close"])
+        self.assertTrue((up.dropna() >= mid.dropna()).all())
+        self.assertTrue((mid.dropna() >= lo.dropna()).all())
+        atr = calc_atr(df["High"], df["Low"], df["Close"])
+        self.assertGreater(float(atr.iloc[-1]), 0.0)
+
+        engine = ProfitTakingEngine(["NVDA"])
+        ohlcv = engine._extract_ohlcv(df)
+        sigs = engine.evaluate_profit_take(ohlcv, entry_price=80.0)
+        names = [n for n, _, _ in sigs]
+        self.assertIn("RSI過熱", names)
+        self.assertIn("漲幅達標", names)
+
+    def test_long_term_growth_metrics(self):
+        from long_term_engine import LongTermEngine
+
+        engine = LongTermEngine(["NVDA"])
+        qdata = {
+            "revenue": [100, 110, 120, 130, 145],
+            "net_income": [10, 12, 14, 16, 20],
+            "op_income": [20, 22, 25, 28, 35],
+            "eps": [1.0, 1.1, 1.2, 1.3, 1.5],
+            "fcf": [10, 11, 12, 13, 15],
+            "surprise": [0.06, 0.07, 0.08, 0.09],
+            "eps_rev_up": 10,
+            "eps_rev_down": 2,
+            "roe": 0.30,
+        }
+        metrics = engine._calc_growth_metrics(qdata)
+        self.assertEqual(metrics["growth_score_max"], 108)
+        self.assertGreater(metrics["growth_score"], 80)
+
+
+@unittest.skipUnless(_has_module("fastapi"), "requires fastapi")
+class TestPositionsServer(unittest.TestCase):
+    def test_render_escapes_html_and_normalizes_tw_symbols(self):
+        from positions_server import _normalize_symbol, _render
+
+        self.assertEqual(_normalize_symbol(" 2330.tw "), "2330.TW")
+        self.assertEqual(_normalize_symbol("brk-b"), "BRK-B")
+        rendered = _render(
+            {"<script>": {"entry_price": 10, "entry_date": "2026-01-01"}},
+            ["2330.TW"],
+        )
+        self.assertNotIn("<script>", rendered)
+        self.assertIn("&lt;script&gt;", rendered)
+
+
+if __name__ == "__main__":
+    unittest.main()

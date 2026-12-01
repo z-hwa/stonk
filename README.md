@@ -24,6 +24,7 @@ main.py (排程器)
 ├── LongTermEngine      — 年尺度買賣 (8 項成長指標 + 大盤 + VIX)
 └── BacktestEngine      — 回測框架 (3 年, 週頻)
 
+core/                   — 共用基礎設施 (BaseEngine, 技術指標, Discord, 日誌)
 data_manager.py         — 增量快取 OHLCV (parquet)
 value_engine.py         — 價值選股 (PE, 市值, 位階)
 engine.py               — RSI 超賣掃描
@@ -32,7 +33,47 @@ expand_db.py            — 從 NASDAQ Trader + S&P 指數擴充 watchlist
 positions_store.py      — 持倉儲存抽象 (local 檔案 / GCS)
 positions_server.py     — FastAPI Web UI (Cloud Run)
 Dockerfile              — Cloud Run image
-deploy/                 — 部署腳本 (cloud_run.sh, install_vm.sh, stonk.service)
+deploy/                 — 部署腳本 (cloud_run.sh, push_vm.sh, install_vm.sh, stonk.service)
+
+tw_stock/               — 台股三個月週期選股與基本面供應鏈系統
+├── db.py               — SQLite 資料庫 (dataset/tw_stocks.db)
+├── fetcher.py          — TWSE/TPEx OpenAPI + MIS 即時報價 + yfinance 5Y財報 + 新聞
+├── metrics.py          — 一階安全邊際篩選 / 硬性淘汰 + 二階 OCF 含金量 / DSO / DIO
+├── supply_chain.py     — 台股上下游供應鏈圖譜與同業月營收交叉比對
+├── screener.py         — 兩階段篩選編排與 Markdown 報表輸出
+└── cli.py              — 命令列工具 (sync / quote / screen / inspect / news / prompt)
+
+prompts/
+└── tw_3m_analyst_prompt.md  — 維護版台股三個月週期分析師 Prompt
+```
+
+---
+
+## 台股三個月週期選股與體檢系統 (`tw_stock/`)
+
+以真實公開數據驅動 LLM 執行「一階量化安全邊際過濾 → 二階財報品質與上下游供應鏈深度體檢」：
+
+```bash
+# 1. 同步 TWSE/TPEx OpenAPI + yfinance 5 年財報/現金流/股價到 dataset/tw_stocks.db
+python -m tw_stock.cli sync --industry 半導體
+
+# 2. 執行一階 + 二階篩選並輸出報告
+python -m tw_stock.cli screen --industry 半導體
+
+# 3. 查詢盤中/最新 MIS 即時報價與法說會新聞
+python -m tw_stock.cli quote 2330 2383 3131
+python -m tw_stock.cli inspect 2330 2383 --sync
+
+# 4. 輸出維護版 Prompt（可附帶本地 DB 最新 JSON 上下文）
+python -m tw_stock.cli prompt --industry 半導體 --with-data
+```
+
+---
+
+## 測試
+
+```bash
+python3 -m unittest discover -s tests -v
 ```
 
 ---

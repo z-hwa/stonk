@@ -8,18 +8,17 @@ LongTermEngine - 年尺度買賣判斷引擎
 - 看重「成長加速度」：營收成長率是否逐季提升
 """
 
-import yfinance as yf
-import pandas as pd
-import os
 import json
-import logging
-import requests
+import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
-from dotenv import load_dotenv
-from tqdm import tqdm
+from datetime import datetime
 
-load_dotenv()
+import pandas as pd
+from tqdm import tqdm
+import yfinance as yf
+
+from core.base_engine import BaseEngine
+from core.logging_utils import ensure_daily_file_handler, get_module_logger
 
 # --- 8 項成長指標權重 (黃金比例設計, Fibonacci 降冪) ---
 # 相鄰項比值 ≈ φ (1.618)，前兩項佔總權重 62.9%
@@ -35,30 +34,19 @@ GROWTH_WEIGHTS = {
     'ROE': 1,           # Return on Equity
 }
 
-# --- Logger 設定 (延遲建立 FileHandler) ---
-logger = logging.getLogger("long_term_engine")
-logger.setLevel(logging.DEBUG)
+logger = get_module_logger("long_term_engine")
 
 
 def _ensure_file_handler():
-    if any(isinstance(h, logging.FileHandler) for h in logger.handlers):
-        return
-    log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
-    os.makedirs(log_dir, exist_ok=True)
-    fh = logging.FileHandler(
-        os.path.join(log_dir, f"longterm_{datetime.now().strftime('%Y%m%d')}.log"),
-        mode="a", encoding="utf-8"
-    )
-    fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
-    logger.addHandler(fh)
+    ensure_daily_file_handler(logger, "longterm")
 
 
-class LongTermEngine:
+class LongTermEngine(BaseEngine):
+    default_discord_color = 0x9B59B6
+
     def __init__(self, watchlist):
-        self.watchlist = watchlist
-        self.cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
+        super().__init__(watchlist)
         self.quarterly_cache_path = os.path.join(self.cache_dir, "_quarterly.json")
-        self.webhook_url = os.getenv("DISCORD_WEBHOOK_URL")
 
         # === 從 .env 讀取參數 ===
         # 大盤指數 (^GSPC=S&P500, ^IXIC=NASDAQ, ^DJI=Dow)
@@ -79,26 +67,13 @@ class LongTermEngine:
 
         # 通知門檻
         self.buy_notify_min = int(os.getenv("LT_BUY_NOTIFY_MIN", 4))
-        self.sell_notify_min = int(os.getenv("LT_SELL_NOTIFY_MIN", 4))
+        self.sell_notify_min = int(os.getenv("LT_SELL_NOTIFY_MIN", 8))
 
         logger.info(
-            f"LongTermEngine 初始化: {len(watchlist)} 檔, 大盤={self.market_index}, "
+            f"LongTermEngine 初始化: {len(self.watchlist)} 檔, 大盤={self.market_index}, "
             f"VIX[{self.vix_complacent}/{self.vix_panic}/{self.vix_extreme}], "
             f"成長門檻 {self.growth_min*100:.0f}%"
         )
-
-    # --- 資料存取 ---
-
-    def get_local_data(self, symbol):
-        path = os.path.join(self.cache_dir, f"{symbol}.parquet")
-        if os.path.exists(path):
-            return pd.read_parquet(path)
-        return None
-
-    def _extract_close_series(self, df):
-        if df.columns.nlevels > 1:
-            return df['Close'].iloc[:, 0]
-        return df['Close']
 
     # --- 大盤環境 (S&P 500 + VIX) ---
 
@@ -163,6 +138,7 @@ class LongTermEngine:
         return {'_date': datetime.now().strftime('%Y-%m-%d')}
 
     def _save_quarterly_cache(self, cache):
+        os.makedirs(self.cache_dir, exist_ok=True)
         cache['_date'] = datetime.now().strftime('%Y-%m-%d')
         with open(self.quarterly_cache_path, 'w') as f:
             json.dump(cache, f)
@@ -255,7 +231,7 @@ class LongTermEngine:
 
     def _prefetch_quarterly(self, cache, workers=5):
         """多線程抓季度資料 (workers 5 避免 401)"""
-        need = [s for s in self.watchlist if s not in cache or s == '_date']
+        need = [s for s in self.watchlist if s != '_date' and s not in cache]
         if not need:
             return
         print(f"🌐 抓取 {len(need)} 檔季度資料 (已快取 {len(cache)-1} 筆)...")
@@ -466,11 +442,11 @@ class LongTermEngine:
             sub['ROE'] = 0
 
         # === 彙總：加權成長評分 (越前面越重要) ===
-        # 權重 8→1 線性遞減，max = 2×36 = +72, min = -1×36 = -36
+        # Fibonacci 權重總和 54, max = 2×54 = +108, min = -1×54 = -54
         weighted = sum(sub.get(k, 0) * w for k, w in GROWTH_WEIGHTS.items())
         m['growth_score_raw'] = weighted  # 可為負
         m['growth_score'] = max(0, weighted)
-        m['growth_score_max'] = 2 * sum(GROWTH_WEIGHTS.values())  # 72
+        m['growth_score_max'] = 2 * sum(GROWTH_WEIGHTS.values())  # 108
         m['subscores'] = sub
 
         return m
@@ -731,22 +707,6 @@ class LongTermEngine:
             lines.append(f"  (無觸發訊號)")
 
         logger.info("\n".join(lines))
-
-    # --- Discord ---
-
-    def send_discord(self, title, description, color=0x9b59b6):
-        payload = {
-            "embeds": [{
-                "title": title,
-                "description": description,
-                "color": color,
-                "timestamp": datetime.utcnow().isoformat()
-            }]
-        }
-        try:
-            requests.post(self.webhook_url, json=payload, timeout=10)
-        except Exception as e:
-            print(f"DC 發送失敗: {e}")
 
     # --- 主掃描 ---
 

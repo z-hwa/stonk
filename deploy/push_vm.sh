@@ -32,7 +32,7 @@ git push
 
 if $SYNC_ENV; then
   echo "▶ 同步 .env 到 VM..."
-  "$GCLOUD" compute scp .env "${VM_INSTANCE}:${VM_DIR}/.env" \
+  "$GCLOUD" compute scp .env "${VM_USER}@${VM_INSTANCE}:${VM_DIR}/.env" \
     --project "$GCP_PROJECT" --zone "$GCP_ZONE"
 fi
 

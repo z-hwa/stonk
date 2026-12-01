@@ -14,12 +14,15 @@ Cloud Run 部署:
   POSITIONS_GCS_BUCKET=your-bucket
   POSITIONS_TOKEN=long-random-string
 """
+import hmac
+import html
 import os
+import re
 from datetime import date
 
-from fastapi import FastAPI, Form, HTTPException, Request, Depends
-from fastapi.responses import HTMLResponse, RedirectResponse
 from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from positions_store import get_store, get_watchlist_store
 
@@ -30,17 +33,24 @@ store = get_store()
 watchlist_store = get_watchlist_store()
 
 TOKEN = os.getenv("POSITIONS_TOKEN", "").strip()
+_SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9._-]{0,15}$")
+
+
+def _normalize_symbol(raw: str) -> str:
+    sym = raw.strip().upper()
+    if not _SYMBOL_RE.match(sym):
+        raise HTTPException(400, "invalid symbol format")
+    return sym
 
 
 def _check_token(request: Request):
     if not TOKEN:
         return  # 未設 token = 不檢查 (本機開發)
-    # Header
     auth = request.headers.get("authorization", "")
-    if auth.startswith("Bearer ") and auth[7:] == TOKEN:
+    if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:], TOKEN):
         return
-    # Query string
-    if request.query_params.get("token") == TOKEN:
+    qtoken = request.query_params.get("token", "")
+    if qtoken and hmac.compare_digest(qtoken, TOKEN):
         return
     raise HTTPException(status_code=401, detail="invalid or missing token")
 
@@ -94,7 +104,7 @@ PAGE = """<!doctype html>
 {table_html}
 
 <form class="add" method="post" action="/add{token_qs}">
-  <input name="symbol" placeholder="Symbol (e.g. AAPL)" required pattern="[A-Za-z]+" autocapitalize="characters">
+  <input name="symbol" placeholder="Symbol (e.g. AAPL, 2330)" required pattern="[A-Za-z0-9._-]+" autocapitalize="characters">
   <input name="entry_price" type="number" step="0.01" min="0.01" placeholder="Entry price" required>
   <input name="entry_date" type="date" value="{today}" required>
   <button type="submit">Add / Update</button>
@@ -105,7 +115,7 @@ PAGE = """<!doctype html>
 {chips_html}
 </div>
 <form class="add-wl" method="post" action="/watchlist/add{token_qs}">
-  <input name="symbol" placeholder="Add ticker (e.g. TSLA)" required pattern="[A-Za-z]+" autocapitalize="characters">
+  <input name="symbol" placeholder="Add ticker (e.g. TSLA, 2330.TW)" required pattern="[A-Za-z0-9._-]+" autocapitalize="characters">
   <button type="submit">Add</button>
 </form>
 
@@ -114,19 +124,22 @@ PAGE = """<!doctype html>
 
 
 def _render(positions: dict, watchlist: list) -> str:
+    tqs = html.escape(_token_qs(), quote=True)
     if positions:
         rows = []
         for sym in sorted(positions.keys()):
             p = positions[sym]
+            safe_sym = html.escape(str(sym), quote=True)
+            safe_date = html.escape(str(p.get("entry_date", "-")), quote=True)
             rows.append(
                 "<tr>"
-                f"<td><strong>{sym}</strong></td>"
+                f"<td><strong>{safe_sym}</strong></td>"
                 f"<td class='num'>${float(p.get('entry_price', 0)):.2f}</td>"
-                f"<td>{p.get('entry_date', '-')}</td>"
+                f"<td>{safe_date}</td>"
                 "<td style='text-align:right'>"
-                f"<form class='inline' method='post' action='/remove{_token_qs()}' "
-                f"onsubmit=\"return confirm('Remove {sym}?')\">"
-                f"<input type='hidden' name='symbol' value='{sym}'>"
+                f"<form class='inline' method='post' action='/remove{tqs}' "
+                f"onsubmit=\"return confirm('Remove {safe_sym}?')\">"
+                f"<input type='hidden' name='symbol' value='{safe_sym}'>"
                 "<button class='danger' type='submit'>×</button>"
                 "</form></td>"
                 "</tr>"
@@ -144,11 +157,12 @@ def _render(positions: dict, watchlist: list) -> str:
     if watchlist:
         chips = []
         for sym in watchlist:
+            safe_sym = html.escape(str(sym), quote=True)
             chips.append(
-                f"<span class='chip'>{sym}"
-                f"<form class='inline' method='post' action='/watchlist/remove{_token_qs()}' "
-                f"onsubmit=\"return confirm('Remove {sym} from watchlist?')\">"
-                f"<input type='hidden' name='symbol' value='{sym}'>"
+                f"<span class='chip'>{safe_sym}"
+                f"<form class='inline' method='post' action='/watchlist/remove{tqs}' "
+                f"onsubmit=\"return confirm('Remove {safe_sym} from watchlist?')\">"
+                f"<input type='hidden' name='symbol' value='{safe_sym}'>"
                 "<button type='submit'>×</button>"
                 "</form></span>"
             )
@@ -161,9 +175,9 @@ def _render(positions: dict, watchlist: list) -> str:
         table_html=table_html,
         wl_count=len(watchlist),
         chips_html=chips_html,
-        token_qs=_token_qs(),
+        token_qs=tqs,
         today=date.today().isoformat(),
-        backend=type(store).__name__,
+        backend=html.escape(type(store).__name__),
     )
 
 
@@ -182,7 +196,7 @@ def add(
 ):
     if entry_price <= 0:
         raise HTTPException(400, "entry_price must be > 0")
-    store.add(symbol.strip().upper(), entry_price, entry_date.strip())
+    store.add(_normalize_symbol(symbol), entry_price, entry_date.strip())
     return RedirectResponse(url=f"/{_token_qs()}", status_code=303)
 
 
@@ -192,7 +206,7 @@ def remove(
     symbol: str = Form(...),
     _=Depends(_check_token),
 ):
-    store.remove(symbol.strip().upper())
+    store.remove(_normalize_symbol(symbol))
     return RedirectResponse(url=f"/{_token_qs()}", status_code=303)
 
 
@@ -202,7 +216,7 @@ def watchlist_add(
     symbol: str = Form(...),
     _=Depends(_check_token),
 ):
-    watchlist_store.add(symbol.strip().upper())
+    watchlist_store.add(_normalize_symbol(symbol))
     return RedirectResponse(url=f"/{_token_qs()}", status_code=303)
 
 
@@ -212,7 +226,7 @@ def watchlist_remove(
     symbol: str = Form(...),
     _=Depends(_check_token),
 ):
-    watchlist_store.remove(symbol.strip().upper())
+    watchlist_store.remove(_normalize_symbol(symbol))
     return RedirectResponse(url=f"/{_token_qs()}", status_code=303)
 
 
@@ -223,5 +237,6 @@ def healthz():
 
 if __name__ == "__main__":
     import uvicorn
+
     port = int(os.getenv("PORT", "8080"))
     uvicorn.run(app, host="0.0.0.0", port=port)

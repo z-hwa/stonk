@@ -13,6 +13,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 [ -f "${SCRIPT_DIR}/../.env" ] && set -a && source "${SCRIPT_DIR}/../.env" && set +a
 
+if command -v gcloud >/dev/null 2>&1; then
+  GCLOUD="gcloud"
+  GSUTIL="gsutil"
+else
+  GCLOUD="${SCRIPT_DIR}/../google-cloud-sdk/bin/gcloud"
+  GSUTIL="${SCRIPT_DIR}/../google-cloud-sdk/bin/gsutil"
+fi
+
 # === CONFIG ===
 PROJECT="${GCP_PROJECT:?請在 .env 設定 GCP_PROJECT}"
 REGION="${GCP_REGION:-asia-east1}"          # 台灣最近: asia-east1
@@ -22,31 +30,31 @@ TOKEN="${POSITIONS_TOKEN:?請設定 POSITIONS_TOKEN (e.g. \$(openssl rand -hex 2
 # =======================
 
 echo "▶ 啟用必要 API..."
-gcloud services enable \
+"$GCLOUD" services enable \
   run.googleapis.com \
   cloudbuild.googleapis.com \
   storage.googleapis.com \
   --project "$PROJECT"
 
 echo "▶ 建立 GCS bucket (若不存在)..."
-gsutil ls -b "gs://${BUCKET}" >/dev/null 2>&1 || \
-  gsutil mb -p "$PROJECT" -l "$REGION" -b on "gs://${BUCKET}"
+"$GSUTIL" ls -b "gs://${BUCKET}" >/dev/null 2>&1 || \
+  "$GSUTIL" mb -p "$PROJECT" -l "$REGION" -b on "gs://${BUCKET}"
 
 echo "▶ 建立 service account..."
 SA_NAME="stonk-positions-sa"
 SA_EMAIL="${SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
-gcloud iam service-accounts describe "$SA_EMAIL" --project "$PROJECT" >/dev/null 2>&1 || \
-  gcloud iam service-accounts create "$SA_NAME" \
+"$GCLOUD" iam service-accounts describe "$SA_EMAIL" --project "$PROJECT" >/dev/null 2>&1 || \
+  "$GCLOUD" iam service-accounts create "$SA_NAME" \
     --display-name "Stonk Positions Web UI" \
     --project "$PROJECT"
 
 echo "▶ 授權 SA 讀寫 bucket..."
-gsutil iam ch \
+"$GSUTIL" iam ch \
   "serviceAccount:${SA_EMAIL}:objectAdmin" \
   "gs://${BUCKET}"
 
 echo "▶ Build & deploy to Cloud Run..."
-gcloud run deploy "$SERVICE" \
+"$GCLOUD" run deploy "$SERVICE" \
   --source . \
   --project "$PROJECT" \
   --region "$REGION" \
@@ -60,7 +68,7 @@ gcloud run deploy "$SERVICE" \
   --timeout 30 \
   --set-env-vars "POSITIONS_BACKEND=gcs,POSITIONS_GCS_BUCKET=${BUCKET},POSITIONS_TOKEN=${TOKEN}"
 
-URL=$(gcloud run services describe "$SERVICE" \
+URL=$("$GCLOUD" run services describe "$SERVICE" \
   --project "$PROJECT" --region "$REGION" --format='value(status.url)')
 
 echo
