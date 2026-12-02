@@ -18,12 +18,13 @@ python main.py
 ## 引擎架構
 
 ```
-main.py (排程器)
+main.py (排程器 + 選配 Discord Bot)
 ├── TradeTimingEngine   — 日/週尺度買賣時機 (RSI, MACD, BB, ATR)
 ├── ProfitTakingEngine  — 獲利回收 + 重新入場
 ├── LongTermEngine      — 年尺度買賣 (8 項成長指標 + 大盤 + VIX)
 └── BacktestEngine      — 回測框架 (3 年, 週頻)
 
+discord_bot.py          — Discord 斜線指令機器人 (/pos_*, /wl_*, /tw_quote, /tw_screen, /whoami)
 core/                   — 共用基礎設施 (BaseEngine, 技術指標, Discord, 日誌)
 data_manager.py         — 增量快取 OHLCV (parquet)
 value_engine.py         — 價值選股 (PE, 市值, 位階)
@@ -67,6 +68,20 @@ python -m tw_stock.cli inspect 2330 2383 --sync
 # 4. 輸出維護版 Prompt（可附帶本地 DB 最新 JSON 上下文）
 python -m tw_stock.cli prompt --industry 半導體 --with-data
 ```
+
+---
+
+## Discord 機器人指令 (`discord_bot.py`)
+
+只要在 `.env` 設定以下變數，隨 `main.py` 啟動時會自動於背景執行 Discord Bot：
+
+```env
+DISCORD_BOT_TOKEN=你的機器人Token
+DISCORD_ALLOWED_USER_IDS=你的DiscordUserID
+# DISCORD_GUILD_ID=你的伺服器ID   # 選填，設定後斜線指令會立即同步到該伺服器
+```
+
+支援指令：`/whoami`（查自己的 User ID）、`/pos_list`、`/pos_add`、`/pos_remove`、`/wl_list`、`/wl_add`、`/wl_remove`、`/tw_quote`、`/tw_screen`、`/scan_now`。
 
 ---
 

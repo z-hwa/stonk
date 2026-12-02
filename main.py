@@ -9,6 +9,7 @@ from pytz import timezone
 
 from core.logging_utils import ensure_daily_file_handler, get_module_logger
 from data_manager import update_local_cache
+from discord_bot import start_discord_bot_in_background
 from engine import StockEngine
 from long_term_engine import LongTermEngine
 from positions_store import get_store, get_watchlist_store
@@ -175,6 +176,9 @@ def main():
 
     print("排程器運行中... (UTC+8)")
     print("  台股平日 10:30/12:30/13:45 | 美股平日 22:00 | 週日 22:00 長期 | 每 12h 心跳")
+    bot_thread = start_discord_bot_in_background()
+    if bot_thread is not None:
+        print("  🤖 Discord Bot 指令監聽已啟動")
     try:
         scheduler.start()
     except (KeyboardInterrupt, SystemExit):
