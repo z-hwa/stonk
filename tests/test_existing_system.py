@@ -40,8 +40,15 @@ class TestPositionsAndWatchlistStore(unittest.TestCase):
             self.assertIn("NVDA", data)
             self.assertEqual(data["NVDA"]["entry_price"], 120.5)
             self.assertEqual(data["NVDA"]["entry_date"], "2026-01-10")
+            self.assertNotIn("shares", data["NVDA"])
+
+            store.add("2308.tw", 125.0, "2026-12-02", shares=5)
+            data = store.load()
+            self.assertEqual(data["2308.TW"]["entry_price"], 125.0)
+            self.assertEqual(data["2308.TW"]["shares"], 5.0)
 
             store.remove("NVDA")
+            store.remove("2308.TW")
             self.assertEqual(store.load(), {})
 
     def test_local_watchlist_crud(self):
@@ -133,7 +140,10 @@ class TestEnginesWithMarketDeps(unittest.TestCase):
         atr = calc_atr(df["High"], df["Low"], df["Close"])
         self.assertGreater(float(atr.iloc[-1]), 0.0)
 
-        engine = ProfitTakingEngine(["NVDA"])
+        engine = ProfitTakingEngine(["NVDA", "2308.TW"])
+        self.assertTrue(engine._matches_market("2308.TW", "tw"))
+        self.assertFalse(engine._matches_market("NVDA", "tw"))
+        self.assertTrue(engine._matches_market("NVDA", "us"))
         ohlcv = engine._extract_ohlcv(df)
         sigs = engine.evaluate_profit_take(ohlcv, entry_price=80.0)
         names = [n for n, _, _ in sigs]

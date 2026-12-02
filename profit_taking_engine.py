@@ -5,7 +5,7 @@ ProfitTakingEngine — 獲利回收 + 重新入場引擎
   LongTermEngine SELL = 棄守 (基本面壞了)
   ProfitTaking   SELL = 獲利回收 (股票沒問題，只是過熱，等回調買回)
 
-獲利回收只對「已獲利」的持倉評估。
+獲利回收只對「已獲利」的持倉評估。支援美股與台股 (*.TW / *.TWO)。
 """
 
 import os
@@ -25,6 +25,14 @@ logger = get_module_logger("profit_taking")
 
 def _ensure_file_handler():
     ensure_daily_file_handler(logger, "profit_take")
+
+
+def is_tw_symbol(symbol: str) -> bool:
+    return str(symbol).upper().endswith((".TW", ".TWO"))
+
+
+def _currency_prefix(symbol: str) -> str:
+    return "NT$" if is_tw_symbol(symbol) else "$"
 
 
 class ProfitTakingEngine(BaseEngine):
@@ -154,7 +162,32 @@ class ProfitTakingEngine(BaseEngine):
 
         return signals
 
-    def _load_ohlcv(self, symbol, auto_fetch=False):
+    @staticmethod
+    def _fetch_tw_intraday_bar(symbol: str):
+        """Fetch live TWSE MIS quote and return a single-row OHLCV dict or None."""
+        try:
+            from tw_stock.fetcher import TwDataFetcher
+
+            code = symbol.split(".")[0]
+            quotes = TwDataFetcher().fetch_realtime_quotes([code])
+            q = quotes.get(code)
+            if not q or not q.get("price"):
+                return None
+            price = float(q["price"])
+            vol_lots = q.get("volume")
+            return {
+                "date": pd.Timestamp.now(tz="Asia/Taipei").normalize().tz_localize(None),
+                "open": float(q.get("open") or price),
+                "high": float(q.get("high") or price),
+                "low": float(q.get("low") or price),
+                "close": price,
+                "volume": float(vol_lots * 1000.0) if vol_lots is not None else 0.0,
+            }
+        except Exception as exc:
+            logger.warning(f"{symbol} MIS 即時報價抓取失敗: {exc}")
+            return None
+
+    def _load_ohlcv(self, symbol, auto_fetch=False, use_realtime_tw=False):
         file_path = os.path.join(self.cache_dir, f"{symbol}.parquet")
         if not os.path.exists(file_path) and auto_fetch:
             logger.info(f"{symbol} 缺快取,呼叫 yfinance 抓取 (period=2y)...")
@@ -176,25 +209,76 @@ class ProfitTakingEngine(BaseEngine):
         if df is None or df.empty:
             return None
 
-        # 去掉今天尚未收盤的不完整 bar
-        today = pd.Timestamp.now(tz="UTC").normalize()
-        if df.index.tz is not None:
-            df = df[df.index.normalize() < today]
+        if is_tw_symbol(symbol):
+            tw_now = pd.Timestamp.now(tz="Asia/Taipei")
+            tw_today = tw_now.normalize()
+            tw_closed = tw_now.weekday() < 5 and (
+                tw_now.hour > 13 or (tw_now.hour == 13 and tw_now.minute >= 35)
+            )
+            idx_norm = df.index.normalize()
+            if df.index.tz is not None:
+                cutoff = tw_today if tw_closed else tw_today - pd.Timedelta(days=1)
+                df = df[idx_norm <= cutoff]
+            else:
+                cutoff = (tw_today if tw_closed else tw_today - pd.Timedelta(days=1)).tz_localize(None)
+                df = df[idx_norm <= cutoff]
+
+            if use_realtime_tw:
+                bar = self._fetch_tw_intraday_bar(symbol)
+                if bar is not None:
+                    ohlcv = self._extract_ohlcv(df) if not df.empty else None
+                    if ohlcv is not None:
+                        last_idx = ohlcv["close"].index[-1]
+                        last_date = pd.Timestamp(last_idx).tz_localize(None).normalize()
+                        if last_date < bar["date"]:
+                            row_idx = bar["date"]
+                            for k in ("open", "high", "low", "close", "volume"):
+                                s = ohlcv[k]
+                                ohlcv[k] = pd.concat([s, pd.Series([bar[k]], index=[row_idx])])
+                            return ohlcv
+                        elif last_date == bar["date"]:
+                            for k in ("open", "high", "low", "close", "volume"):
+                                if bar[k] > 0 or k != "volume":
+                                    ohlcv[k].iloc[-1] = bar[k]
+                            return ohlcv
         else:
-            df = df[df.index.normalize() < today.tz_localize(None)]
+            # 美股：去掉今天尚未收盤的不完整 bar
+            today = pd.Timestamp.now(tz="UTC").normalize()
+            if df.index.tz is not None:
+                df = df[df.index.normalize() < today]
+            else:
+                df = df[df.index.normalize() < today.tz_localize(None)]
+
         if df.empty:
             return None
         return self._extract_ohlcv(df)
 
-    def run_profit_scan(self):
+    @staticmethod
+    def _matches_market(symbol: str, market_filter: str = None) -> bool:
+        if not market_filter:
+            return True
+        if market_filter == "tw":
+            return is_tw_symbol(symbol)
+        if market_filter == "us":
+            return not is_tw_symbol(symbol)
+        return True
+
+    def run_profit_scan(self, market_filter: str = None, use_realtime_tw: bool = False, quiet_if_empty: bool = False):
         """獲利回收以 GCP 持倉為準,重新入場以 watchlist − 持倉 為準"""
         _ensure_file_handler()
-        print(f"[{datetime.now()}] 啟動獲利回收掃描...")
-        logger.info("========== 獲利回收掃描開始 ==========")
+        tag = "[TW]" if market_filter == "tw" else "[US]" if market_filter == "us" else ""
+        print(f"[{datetime.now()}] 啟動獲利回收掃描 {tag}...")
+        logger.info(f"========== 獲利回收掃描開始 {tag} ==========")
 
         positions = self.positions_store.load()
-        held_symbols = sorted(positions.keys())
-        reentry_symbols = sorted(set(self.watchlist) - set(held_symbols))
+        held_symbols = sorted(
+            s for s in positions.keys() if self._matches_market(s, market_filter)
+        )
+        reentry_symbols = sorted(
+            s
+            for s in (set(self.watchlist) - set(positions.keys()))
+            if self._matches_market(s, market_filter)
+        )
 
         take_profit_alerts = []
         add_position_alerts = []
@@ -209,12 +293,15 @@ class ProfitTakingEngine(BaseEngine):
         for symbol in pbar:
             pbar.set_postfix_str(symbol)
             try:
-                ohlcv = self._load_ohlcv(symbol, auto_fetch=True)
+                ohlcv = self._load_ohlcv(
+                    symbol, auto_fetch=True, use_realtime_tw=use_realtime_tw
+                )
                 if ohlcv is None:
                     logger.warning(f"{symbol} 持倉但快取取不到,跳過")
                     continue
                 price = float(ohlcv["close"].iloc[-1])
                 entry_price = positions[symbol].get("entry_price")
+                shares = positions[symbol].get("shares")
                 if not entry_price or entry_price <= 0:
                     logger.warning(f"{symbol} 持倉缺 entry_price,跳過")
                     continue
@@ -227,13 +314,15 @@ class ProfitTakingEngine(BaseEngine):
                             "symbol": symbol,
                             "price": price,
                             "entry": entry_price,
+                            "shares": shares,
                             "score": score,
                             "pnl_pct": (price - entry_price) / entry_price,
                             "signals": sigs,
                         }
                     )
+                cur = _currency_prefix(symbol)
                 logger.info(
-                    f"{symbol:6s} | 持倉 ${entry_price:.2f}→${price:.2f} "
+                    f"{symbol:8s} | 持倉 {cur}{entry_price:.2f}→{cur}{price:.2f} "
                     f"({(price-entry_price)/entry_price*100:+.1f}%) | "
                     f"PT_SELL={score} | {[n for n, _, _ in sigs]}"
                 )
@@ -246,13 +335,14 @@ class ProfitTakingEngine(BaseEngine):
                             "symbol": symbol,
                             "price": price,
                             "entry": entry_price,
+                            "shares": shares,
                             "score": add_score,
                             "pnl_pct": (price - entry_price) / entry_price,
                             "signals": add_sigs,
                         }
                     )
                 logger.info(
-                    f"{symbol:6s} | 加倉評估 ADD={add_score} | {[n for n, _, _ in add_sigs]}"
+                    f"{symbol:8s} | 加倉評估 ADD={add_score} | {[n for n, _, _ in add_sigs]}"
                 )
             except Exception as e:
                 logger.error(f"{symbol} 獲利回收評估出錯: {e}")
@@ -267,7 +357,7 @@ class ProfitTakingEngine(BaseEngine):
         for symbol in pbar:
             pbar.set_postfix_str(symbol)
             try:
-                ohlcv = self._load_ohlcv(symbol)
+                ohlcv = self._load_ohlcv(symbol, use_realtime_tw=use_realtime_tw)
                 if ohlcv is None:
                     continue
                 price = float(ohlcv["close"].iloc[-1])
@@ -282,44 +372,56 @@ class ProfitTakingEngine(BaseEngine):
                             "signals": sigs,
                         }
                     )
+                cur = _currency_prefix(symbol)
                 logger.info(
-                    f"{symbol:6s} | 未持倉 ${price:.2f} | REENTRY={score} | {[n for n, _, _ in sigs]}"
+                    f"{symbol:8s} | 未持倉 {cur}{price:.2f} | REENTRY={score} | {[n for n, _, _ in sigs]}"
                 )
             except Exception as e:
                 logger.error(f"{symbol} 重新入場評估出錯: {e}")
         pbar.close()
 
+        prefix = f"[PROFIT]{tag}" if tag else "[PROFIT]"
+
         if take_profit_alerts:
             take_profit_alerts.sort(key=lambda x: x["score"], reverse=True)
             lines = []
             for a in take_profit_alerts:
+                cur = _currency_prefix(a["symbol"])
                 details = " + ".join(f"{n}({d})" for n, _, d in a["signals"])
+                shares_str = ""
+                if a.get("shares"):
+                    pnl_amt = (a["price"] - a["entry"]) * float(a["shares"])
+                    shares_str = f" | {float(a['shares']):g}股 損益 {cur}{pnl_amt:+,.2f}"
                 lines.append(
                     f"💰 **{a['symbol']}** Score:{a['score']} | "
-                    f"${a['entry']:.2f}→${a['price']:.2f} ({a['pnl_pct']*100:+.1f}%)\n  _{details}_"
+                    f"{cur}{a['entry']:.2f}→{cur}{a['price']:.2f} ({a['pnl_pct']*100:+.1f}%){shares_str}\n"
+                    f"  _{details}_"
                 )
-            self.send_discord("[PROFIT] 💰 獲利回收提醒", "\n\n".join(lines), color=0xF39C12)
+            self.send_discord(f"{prefix} 💰 獲利回收提醒", "\n\n".join(lines), color=0xF39C12)
 
         if add_position_alerts:
             add_position_alerts.sort(key=lambda x: x["score"], reverse=True)
             lines = []
             for a in add_position_alerts:
+                cur = _currency_prefix(a["symbol"])
                 details = " + ".join(f"{n}({d})" for n, _, d in a["signals"])
                 lines.append(
                     f"➕ **{a['symbol']}** Score:{a['score']} | "
-                    f"持倉${a['entry']:.2f} 現價${a['price']:.2f} ({a['pnl_pct']*100:+.1f}%)\n  _{details}_"
+                    f"持倉{cur}{a['entry']:.2f} 現價{cur}{a['price']:.2f} ({a['pnl_pct']*100:+.1f}%)\n  _{details}_"
                 )
-            self.send_discord("[PROFIT] ➕ 加倉機會提醒", "\n\n".join(lines), color=0x3498DB)
+            self.send_discord(f"{prefix} ➕ 加倉機會提醒", "\n\n".join(lines), color=0x3498DB)
 
         if reentry_alerts:
             reentry_alerts.sort(key=lambda x: x["score"], reverse=True)
             lines = []
             for a in reentry_alerts:
+                cur = _currency_prefix(a["symbol"])
                 details = " + ".join(f"{n}({d})" for n, _, d in a["signals"])
-                lines.append(f"🔄 **{a['symbol']}** Score:{a['score']} | ${a['price']:.2f}\n  _{details}_")
-            self.send_discord("[PROFIT] 🔄 重新入場提醒", "\n\n".join(lines), color=0x2ECC71)
+                lines.append(f"🔄 **{a['symbol']}** Score:{a['score']} | {cur}{a['price']:.2f}\n  _{details}_")
+            self.send_discord(f"{prefix} 🔄 重新入場提醒", "\n\n".join(lines), color=0x2ECC71)
 
-        self.send_discord("[PROFIT] 獲利策略", "\n\n掃描完成")
+        if not quiet_if_empty or take_profit_alerts or add_position_alerts or reentry_alerts:
+            self.send_discord(f"{prefix} 獲利策略", "\n\n掃描完成")
         logger.info("========== 掃描結束 ==========")
 
 

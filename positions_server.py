@@ -19,6 +19,7 @@ import html
 import os
 import re
 from datetime import date
+from typing import Optional
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
@@ -79,7 +80,7 @@ PAGE = """<!doctype html>
            border-radius: 6px; cursor: pointer; }}
   button:hover {{ background: #8882; }}
   button.danger {{ color: #c33; }}
-  .add {{ display: grid; grid-template-columns: 1fr 1fr 1fr auto; gap: .5rem;
+  .add {{ display: grid; grid-template-columns: 1.2fr 1fr 1fr 1fr auto; gap: .5rem;
          padding: 1rem; border: 1px solid #8884; border-radius: 8px; }}
   .add input {{ padding: .5rem; border: 1px solid #8886; border-radius: 6px;
                background: transparent; color: inherit; font: inherit; }}
@@ -104,8 +105,9 @@ PAGE = """<!doctype html>
 {table_html}
 
 <form class="add" method="post" action="/add{token_qs}">
-  <input name="symbol" placeholder="Symbol (e.g. AAPL, 2330)" required pattern="[A-Za-z0-9._-]+" autocapitalize="characters">
+  <input name="symbol" placeholder="Symbol (e.g. AAPL, 2308.TW)" required pattern="[A-Za-z0-9._-]+" autocapitalize="characters">
   <input name="entry_price" type="number" step="0.01" min="0.01" placeholder="Entry price" required>
+  <input name="shares" type="number" step="0.001" min="0.001" placeholder="Shares (opt)">
   <input name="entry_date" type="date" value="{today}" required>
   <button type="submit">Add / Update</button>
 </form>
@@ -131,10 +133,16 @@ def _render(positions: dict, watchlist: list) -> str:
             p = positions[sym]
             safe_sym = html.escape(str(sym), quote=True)
             safe_date = html.escape(str(p.get("entry_date", "-")), quote=True)
+            currency = "NT$" if str(sym).endswith((".TW", ".TWO")) else "$"
+            shares_val = p.get("shares")
+            shares_str = (
+                f"{float(shares_val):g}" if shares_val not in (None, "") else "-"
+            )
             rows.append(
                 "<tr>"
                 f"<td><strong>{safe_sym}</strong></td>"
-                f"<td class='num'>${float(p.get('entry_price', 0)):.2f}</td>"
+                f"<td class='num'>{currency}{float(p.get('entry_price', 0)):.2f}</td>"
+                f"<td class='num'>{shares_str}</td>"
                 f"<td>{safe_date}</td>"
                 "<td style='text-align:right'>"
                 f"<form class='inline' method='post' action='/remove{tqs}' "
@@ -146,7 +154,7 @@ def _render(positions: dict, watchlist: list) -> str:
             )
         table_html = (
             "<table><thead><tr>"
-            "<th>Symbol</th><th class='num'>Entry</th><th>Date</th><th></th>"
+            "<th>Symbol</th><th class='num'>Entry</th><th class='num'>Shares</th><th>Date</th><th></th>"
             "</tr></thead><tbody>"
             + "".join(rows)
             + "</tbody></table>"
@@ -192,11 +200,14 @@ def add(
     symbol: str = Form(...),
     entry_price: float = Form(...),
     entry_date: str = Form(...),
+    shares: Optional[float] = Form(None),
     _=Depends(_check_token),
 ):
     if entry_price <= 0:
         raise HTTPException(400, "entry_price must be > 0")
-    store.add(_normalize_symbol(symbol), entry_price, entry_date.strip())
+    if shares is not None and shares <= 0:
+        raise HTTPException(400, "shares must be > 0")
+    store.add(_normalize_symbol(symbol), entry_price, entry_date.strip(), shares=shares)
     return RedirectResponse(url=f"/{_token_qs()}", status_code=303)
 
 

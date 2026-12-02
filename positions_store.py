@@ -68,12 +68,21 @@ class PositionsStore:
     def save(self, positions: Dict[str, dict]) -> None:
         raise NotImplementedError
 
-    def add(self, symbol: str, entry_price: float, entry_date: str) -> Dict[str, dict]:
+    def add(
+        self,
+        symbol: str,
+        entry_price: float,
+        entry_date: str,
+        shares: Any = None,
+    ) -> Dict[str, dict]:
         positions = self.load()
-        positions[symbol.upper()] = {
+        entry: Dict[str, Any] = {
             "entry_price": float(entry_price),
             "entry_date": entry_date,
         }
+        if shares is not None and str(shares).strip() != "":
+            entry["shares"] = float(shares)
+        positions[symbol.upper()] = entry
         self.save(positions)
         return positions
 

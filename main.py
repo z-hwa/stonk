@@ -1,4 +1,3 @@
-import logging
 import os
 import sqlite3
 from datetime import datetime
@@ -13,7 +12,7 @@ from data_manager import update_local_cache
 from engine import StockEngine
 from long_term_engine import LongTermEngine
 from positions_store import get_store, get_watchlist_store
-from profit_taking_engine import ProfitTakingEngine
+from profit_taking_engine import ProfitTakingEngine, is_tw_symbol
 from trade_engine import TradeTimingEngine  # noqa: F401 (保留給排程切換)
 from value_engine import ValueEngine  # noqa: F401 (保留給排程切換)
 
@@ -64,31 +63,37 @@ def long_term_scan_job():
 
 def daily_scan_job():
     """收盤後完整掃描：資料同步 → RSI → 價值 → 交易時機 (目前停用)"""
-    # update_local_cache()
-    # current_list = get_watchlist_from_db()
-    # if not current_list:
-    #     print("⚠️ 監控清單為空，取消本次掃描。")
-    #     return
-    # StockEngine(current_list).run_daily_scan()
-    # ValueEngine(current_list).run_value_scan()
-    # timing_scan_job()
     pass
 
 
 def timing_scan_job():
-    """盤前交易時機掃描 + 獲利回收 (自選股 ∪ GCP 持倉)"""
+    """美股盤前交易時機掃描 + 獲利回收 (自選股 ∪ GCP 持倉，排除台股)"""
     timing_list = get_timing_watchlist()
     held = list(get_store().load().keys())
-    scan_list = sorted(set(timing_list) | set(held))
+    scan_list = sorted(s for s in (set(timing_list) | set(held)) if not is_tw_symbol(s))
     if not scan_list:
         return
     update_local_cache(symbols=scan_list)
 
-    # t_engine = TradeTimingEngine(timing_list)
-    # t_engine.run_timing_scan()
+    pt_engine = ProfitTakingEngine(timing_list)
+    pt_engine.run_profit_scan(market_filter="us")
+
+
+def tw_timing_scan_job(use_realtime: bool = True, quiet_if_empty: bool = True):
+    """台股盤中/盤後獲利回收掃描 (自選股 ∪ GCP 持倉中之 .TW / .TWO)"""
+    timing_list = get_timing_watchlist()
+    held = list(get_store().load().keys())
+    tw_list = sorted(s for s in (set(timing_list) | set(held)) if is_tw_symbol(s))
+    if not tw_list:
+        return
+    update_local_cache(symbols=tw_list)
 
     pt_engine = ProfitTakingEngine(timing_list)
-    pt_engine.run_profit_scan()
+    pt_engine.run_profit_scan(
+        market_filter="tw",
+        use_realtime_tw=use_realtime,
+        quiet_if_empty=quiet_if_empty,
+    )
 
 
 def _run_safely(job_name: str, fn, notifier: StockEngine):
@@ -116,27 +121,48 @@ def main():
     system_engine.send_discord(
         "系統狀態",
         "🚀 監控排程系統已啟動\n"
-        "模式：獲利回收 + 長期掃描\n"
+        "模式：台股盤中/盤後止盈 + 美股獲利回收 + 長期掃描\n"
         f"時區：UTC+8 | 時間：`{datetime.now(tw_tz).strftime('%Y-%m-%d %H:%M:%S')}`",
         color=0x3498DB,
     )
 
-    # 2. 啟動時先跑一次盤前獲利回收掃描，並排程週一至五 22:00 UTC+8
+    # 2. 啟動時執行一次美股與台股掃描
     _run_safely("timing_scan_startup", timing_scan_job, system_engine)
+    _run_safely(
+        "tw_timing_scan_startup",
+        lambda: tw_timing_scan_job(use_realtime=True, quiet_if_empty=False),
+        system_engine,
+    )
+
+    # 3. 台股盤中 + 盤後止盈掃描 (週一至五 10:30, 12:30 盤中即時；13:45 收盤確認)
+    for hour, minute, rt, quiet, jid in (
+        (10, 30, True, True, "tw_scan_1030"),
+        (12, 30, True, True, "tw_scan_1230"),
+        (13, 45, False, False, "tw_scan_1345"),
+    ):
+        scheduler.add_job(
+            lambda _rt=rt, _q=quiet, _jid=jid: _run_safely(
+                _jid, lambda: tw_timing_scan_job(use_realtime=_rt, quiet_if_empty=_q), system_engine
+            ),
+            CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute, second=0, timezone=tw_tz),
+            id=jid,
+        )
+
+    # 4. 美股盤前獲利回收掃描 (週一至五 22:00 UTC+8)
     scheduler.add_job(
         lambda: _run_safely("timing_scan_job", timing_scan_job, system_engine),
         CronTrigger(day_of_week="mon-fri", hour=22, minute=0, second=0, timezone=tw_tz),
         id="timing_scan_job",
     )
 
-    # 3. 長期 (年尺度) 掃描 (每週日 22:00 UTC+8)
+    # 5. 長期 (年尺度) 掃描 (每週日 22:00 UTC+8)
     scheduler.add_job(
         lambda: _run_safely("long_term_scan_job", long_term_scan_job, system_engine),
         CronTrigger(day_of_week="sun", hour=22, minute=0, second=0, timezone=tw_tz),
         id="long_term_scan_job",
     )
 
-    # 4. 心跳通知 (每 12 小時)
+    # 6. 心跳通知 (每 12 小時)
     def _heartbeat():
         system_engine.send_discord(
             "系統心跳",
@@ -148,7 +174,7 @@ def main():
     scheduler.add_job(_heartbeat, "interval", hours=12, id="heartbeat_job")
 
     print("排程器運行中... (UTC+8)")
-    print("  平日 22:00 獲利回收 | 週日 22:00 長期掃描 | 每 12h 心跳")
+    print("  台股平日 10:30/12:30/13:45 | 美股平日 22:00 | 週日 22:00 長期 | 每 12h 心跳")
     try:
         scheduler.start()
     except (KeyboardInterrupt, SystemExit):

@@ -2,7 +2,7 @@ import logging
 import os
 import sqlite3
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 from tqdm import tqdm
@@ -67,7 +67,11 @@ def _categorize_symbols(symbols):
     - full_list: 需要重新抓 2 年完整資料 (新標的或快取太舊)
     - incremental_groups: 只需增量更新 {start_date: [symbols]}
     """
-    today = datetime.now().date()
+    tw_now = datetime.now(timezone(timedelta(hours=8)))
+    today = tw_now.date()
+    tw_closed_today = tw_now.weekday() < 5 and (
+        tw_now.hour > 13 or (tw_now.hour == 13 and tw_now.minute >= 35)
+    )
     full_list = []
     incremental_groups = defaultdict(list)
 
@@ -78,10 +82,15 @@ def _categorize_symbols(symbols):
             continue
 
         days_old = (today - last_date).days
-        if days_old <= 1:
+        is_tw = str(sym).upper().endswith((".TW", ".TWO"))
+        if is_tw and tw_closed_today:
+            if days_old <= 0:
+                continue
+        elif days_old <= 1:
             # 今天或昨天的資料 → 跳過 (美股可能尚未收盤，避免 start > end 錯誤)
             continue
-        elif days_old > FULL_REFRESH_DAYS:
+
+        if days_old > FULL_REFRESH_DAYS:
             full_list.append(sym)
         else:
             start = last_date + timedelta(days=1)
