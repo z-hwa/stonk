@@ -345,20 +345,43 @@ def create_bot():
         await interaction.followup.send(f"✅ 已完成 `{m}` 獲利回收掃描（共檢查 {cnt} 檔），結果已發送至通知頻道。", ephemeral=True)
 
     @client.event
+    async def on_guild_join(guild):
+        guild_id = os.getenv("DISCORD_GUILD_ID", "").strip()
+        if guild_id.isdigit() and guild.id == int(guild_id):
+            try:
+                tree.copy_global_to(guild=guild)
+                synced = await tree.sync(guild=guild)
+                logger.info(f"加入目標伺服器 {guild.id}，已同步 {len(synced)} 個斜線指令")
+            except Exception as exc:
+                logger.warning(f"加入伺服器 {guild.id} 同步指令失敗: {exc}")
+
+    @client.event
     async def on_ready():
         ensure_daily_file_handler(logger, "discord_bot")
         guild_id = os.getenv("DISCORD_GUILD_ID", "").strip()
         try:
-            if guild_id.isdigit():
-                guild = discord.Object(id=int(guild_id))
+            global_synced = await tree.sync()
+            logger.info(f"Discord Bot 已上線 ({client.user}), 全域同步 {len(global_synced)} 個指令")
+        except Exception as exc:
+            logger.exception(f"Discord 全域指令同步失敗: {exc}")
+
+        if guild_id.isdigit():
+            guild = discord.Object(id=int(guild_id))
+            try:
                 tree.copy_global_to(guild=guild)
                 synced = await tree.sync(guild=guild)
-                logger.info(f"Discord Bot 已上線 ({client.user}), 同步 {len(synced)} 個指令到 Guild {guild_id}")
-            else:
-                synced = await tree.sync()
-                logger.info(f"Discord Bot 已上線 ({client.user}), 全域同步 {len(synced)} 個指令")
-        except Exception as exc:
-            logger.exception(f"Discord 指令同步失敗: {exc}")
+                logger.info(f"已即時同步 {len(synced)} 個指令到 Guild {guild_id}")
+            except discord.Forbidden:
+                invite_url = (
+                    f"https://discord.com/oauth2/authorize?client_id={client.application_id}"
+                    "&permissions=2147502080&scope=bot%20applications.commands"
+                )
+                logger.warning(
+                    f"無權限同步指令到 Guild {guild_id} (403 Missing Access)，"
+                    f"請用此連結將 Bot 邀請至伺服器（含 applications.commands）: {invite_url}"
+                )
+            except Exception as exc:
+                logger.exception(f"Discord Guild 指令同步失敗: {exc}")
 
     return client, tree
 
