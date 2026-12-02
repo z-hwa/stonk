@@ -78,8 +78,11 @@ python -m tw_stock.cli prompt --industry 半導體 --with-data
 ```env
 DISCORD_BOT_TOKEN=你的機器人Token
 DISCORD_ALLOWED_USER_IDS=你的DiscordUserID
+DISCORD_NOTIFY_CHANNEL_ID=定時通知頻道ID
 # DISCORD_GUILD_ID=你的伺服器ID   # 選填，設定後斜線指令會立即同步到該伺服器
 ```
+
+設定 `DISCORD_BOT_TOKEN` 與 `DISCORD_NOTIFY_CHANNEL_ID` 後，所有系統排程通知（台股／美股止盈、長期掃描、心跳）會直接由機器人發送至指定頻道，無須再使用 Webhook。
 
 支援指令：`/whoami`（查自己的 User ID）、`/pos_list`、`/pos_add`、`/pos_remove`、`/wl_list`、`/wl_add`、`/wl_remove`、`/tw_quote`、`/tw_screen`、`/scan_now`。
 

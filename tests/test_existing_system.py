@@ -96,7 +96,29 @@ class TestLoggingAndDiscordCore(unittest.TestCase):
             chunks = _chunk_description("line\n" * 2000, limit=100)
             self.assertGreater(len(chunks), 1)
             self.assertTrue(all(len(c) <= 100 for c in chunks))
-            self.assertFalse(send_discord("", "title", "desc"))
+            with patch.dict(
+                os.environ,
+                {"DISCORD_BOT_TOKEN": "", "DISCORD_NOTIFY_CHANNEL_ID": ""},
+                clear=False,
+            ):
+                self.assertFalse(send_discord("", "title", "desc"))
+
+            with patch("core.discord_client.requests.post") as mock_post:
+                mock_post.return_value = MagicMock(ok=True)
+                ok = send_discord(
+                    "",
+                    "Test",
+                    "Hello",
+                    bot_token="bot-tok",
+                    channel_id="1394140816355627049",
+                )
+                self.assertTrue(ok)
+                called_url = mock_post.call_args[0][0]
+                self.assertIn("/channels/1394140816355627049/messages", called_url)
+                self.assertEqual(
+                    mock_post.call_args[1]["headers"]["Authorization"],
+                    "Bot bot-tok",
+                )
         finally:
             if fake_requests is not None:
                 sys.modules.pop("requests", None)
