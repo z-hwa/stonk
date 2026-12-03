@@ -148,8 +148,9 @@ class TestEnginesWithMarketDeps(unittest.TestCase):
         return df
 
     def test_indicators_and_profit_taking(self):
+        import pandas as pd
         from core.indicators import calc_atr, calc_bollinger, calc_macd, calc_rsi
-        from profit_taking_engine import ProfitTakingEngine
+        from profit_taking_engine import ProfitTakingEngine, _tw_intraday_volume_scale
 
         df = self._make_ohlcv()
         rsi = calc_rsi(df["Close"])
@@ -167,10 +168,34 @@ class TestEnginesWithMarketDeps(unittest.TestCase):
         self.assertFalse(engine._matches_market("NVDA", "tw"))
         self.assertTrue(engine._matches_market("NVDA", "us"))
         ohlcv = engine._extract_ohlcv(df)
-        sigs = engine.evaluate_profit_take(ohlcv, entry_price=80.0)
+        sigs = engine.evaluate_profit_take(ohlcv, entry_price=80.0, entry_date="2025-01-01")
         names = [n for n, _, _ in sigs]
         self.assertIn("RSI過熱", names)
         self.assertIn("漲幅達標", names)
+
+        # TW intraday volume scaling avoids false 量價背離 at 10:30 when 1/3 day has elapsed
+        scale_1030 = _tw_intraday_volume_scale(pd.Timestamp("2026-12-03 10:30:00+08:00"))
+        self.assertAlmostEqual(scale_1030, 3.0)
+        ohlcv_tw = {k: v.copy() for k, v in ohlcv.items()}
+        ohlcv_tw["volume"].iloc[-1] = 400_000.0  # 0.4x avg daily vol, but 1.2x projected at 10:30
+        tw_sigs = engine.evaluate_profit_take(
+            ohlcv_tw,
+            entry_price=125.0,
+            entry_date="2025-11-01",
+            symbol="2308.TW",
+            is_intraday_tw=True,
+            now_tw=pd.Timestamp("2026-12-03 10:30:00+08:00"),
+        )
+        self.assertNotIn("量價背離", [n for n, _, _ in tw_sigs])
+        self.assertIn("波段達標", [n for n, _, _ in tw_sigs])
+
+        # Two-tier classification: ATR trailing stop + profit target (>=4) -> FULL_EXIT; score 4 without ATR -> TRIM
+        self.assertEqual(engine._classify_profit_take_level([("ATR停利", 3, ""), ("波段達標", 1, "")], 4), "FULL_EXIT")
+        self.assertEqual(engine._classify_profit_take_level([("RSI過熱", 2, ""), ("均線乖離", 2, "")], 4), "TRIM")
+
+        # TW defensive stop-loss check when underwater
+        def_sigs = engine.evaluate_tw_defense(ohlcv, entry_price=200.0)
+        self.assertIn("觸及停損線", [n for n, _, _ in def_sigs])
 
     def test_long_term_growth_metrics(self):
         from long_term_engine import LongTermEngine

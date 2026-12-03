@@ -1,15 +1,20 @@
 """
-ProfitTakingEngine — 獲利回收 + 重新入場引擎
+ProfitTakingEngine — 獲利回收 + 重新入場 + 台股波段防守引擎
 
 哲學:
   LongTermEngine SELL = 棄守 (基本面壞了)
-  ProfitTaking   SELL = 獲利回收 (股票沒問題，只是過熱，等回調買回)
+  ProfitTaking   SELL = 獲利回收 (過熱先分批減碼，或跌破進場後追蹤止損出清，等回調買回)
 
-獲利回收只對「已獲利」的持倉評估。支援美股與台股 (*.TW / *.TWO)。
+支援美股與台股 (*.TW / *.TWO)：
+  - 台股盤中支援依已開盤時間比例推算預估全日量，避免誤觸量價背離
+  - ATR 移動停利改以「進場日後最高價」計算，並依獲利幅度動態縮緊倍數
+  - 兩段式提醒：過熱分批減碼 (PT_TRIM_NOTIFY_MIN=4) / 明確獲利了結 (ATR停利+達標 或 >=PT_SELL_NOTIFY_MIN)
+  - 台股專屬防守停損提醒 (PT_TW_STOP_LOSS_PCT=0.08 或跌破均線雙防線)
 """
 
 import os
 from datetime import datetime
+from typing import Optional
 
 import pandas as pd
 from tqdm import tqdm
@@ -35,6 +40,23 @@ def _currency_prefix(symbol: str) -> str:
     return "NT$" if is_tw_symbol(symbol) else "$"
 
 
+def _tw_intraday_volume_scale(now_tw: Optional[pd.Timestamp] = None) -> Optional[float]:
+    """
+    Return volume projection multiplier (270 / elapsed_minutes) during TW intraday (09:00-13:30).
+    Returns None before 09:15 (too noisy) or outside regular TW trading hours.
+    """
+    ts = now_tw or pd.Timestamp.now(tz="Asia/Taipei")
+    if ts.weekday() >= 5:
+        return None
+    mins = ts.hour * 60 + ts.minute
+    open_mins = 9 * 60
+    close_mins = 13 * 60 + 30
+    if mins < open_mins + 15 or mins >= close_mins:
+        return None
+    elapsed = mins - open_mins
+    return 270.0 / float(elapsed)
+
+
 class ProfitTakingEngine(BaseEngine):
     default_discord_color = 0xF39C12
 
@@ -46,16 +68,52 @@ class ProfitTakingEngine(BaseEngine):
         self.rsi_overbought = int(os.getenv("PT_RSI_OVERBOUGHT", 75))
         self.ma_deviation_pct = float(os.getenv("PT_MA_DEVIATION_PCT", 0.15))
         self.profit_target_pct = float(os.getenv("PT_PROFIT_TARGET_PCT", 0.30))
-        self.sell_notify_min = int(os.getenv("PT_SELL_NOTIFY_MIN", 4))
+        self.tw_profit_trim_pct = float(os.getenv("PT_TW_PROFIT_TRIM_PCT", 0.15))
+        self.tw_profit_target_pct = float(os.getenv("PT_TW_PROFIT_TARGET_PCT", 0.25))
+        self.tw_stop_loss_pct = float(os.getenv("PT_TW_STOP_LOSS_PCT", 0.08))
+        self.trim_notify_min = int(os.getenv("PT_TRIM_NOTIFY_MIN", 4))
+        self.sell_notify_min = int(os.getenv("PT_SELL_NOTIFY_MIN", 6))
         self.reentry_notify_min = int(os.getenv("PT_REENTRY_NOTIFY_MIN", 3))
 
     _calc_rsi = staticmethod(calc_rsi)
     _calc_atr = staticmethod(calc_atr)
     _calc_bollinger = staticmethod(calc_bollinger)
 
-    def evaluate_profit_take(self, ohlcv, entry_price):
+    @staticmethod
+    def _slice_since_entry(series: pd.Series, entry_date: Optional[str]) -> pd.Series:
+        if not entry_date:
+            return series.tail(20)
+        try:
+            entry_ts = pd.Timestamp(entry_date).normalize()
+            idx = series.index
+            if idx.tz is not None:
+                idx_naive = idx.tz_localize(None).normalize()
+            else:
+                idx_naive = idx.normalize()
+            sliced = series[idx_naive >= entry_ts]
+            return sliced if not sliced.empty else series.tail(20)
+        except Exception:
+            return series.tail(20)
+
+    def _effective_atr_mult(self, unrealized_pct: float) -> float:
+        """Tighten trailing stop for big winners, keep slightly wider room early on."""
+        if unrealized_pct >= 0.25:
+            return min(self.atr_trail_mult, 1.5)
+        if unrealized_pct < 0.10:
+            return max(self.atr_trail_mult, 2.2)
+        return self.atr_trail_mult
+
+    def evaluate_profit_take(
+        self,
+        ohlcv,
+        entry_price,
+        entry_date: Optional[str] = None,
+        symbol: Optional[str] = None,
+        is_intraday_tw: bool = False,
+        now_tw: Optional[pd.Timestamp] = None,
+    ):
         """
-        評估是否該獲利了結。只對已獲利部位。
+        評估是否該獲利了結／分批減碼。只對已獲利部位。
         回傳 [(signal_name, weight, detail)]
         """
         close = ohlcv["close"]
@@ -69,13 +127,18 @@ class ProfitTakingEngine(BaseEngine):
         if unrealized_pct <= 0:
             return signals
 
-        # 1. 動態停利 ATR (3 分)
+        # 1. 動態停利 ATR (3 分) — 以進場後最高價計算，並依獲利縮緊倍數
         atr = self._calc_atr(high, low, close)
         if not pd.isna(atr.iloc[-1]):
-            recent_high = float(close.tail(20).max())
-            stop = recent_high - self.atr_trail_mult * float(atr.iloc[-1])
-            if price < stop:
-                signals.append(("ATR停利", 3, f"止損={stop:.2f},高={recent_high:.2f}"))
+            since_high = self._slice_since_entry(high, entry_date)
+            since_close = self._slice_since_entry(close, entry_date)
+            trailing_high = max(float(since_high.max()), float(since_close.max()))
+            eff_mult = self._effective_atr_mult(unrealized_pct)
+            stop = trailing_high - eff_mult * float(atr.iloc[-1])
+            if trailing_high > entry_price and price < stop:
+                signals.append(
+                    ("ATR停利", 3, f"止損={stop:.2f},高={trailing_high:.2f}({eff_mult:.1f}x)")
+                )
 
         # 2. RSI 過熱 (2 分)
         rsi = self._calc_rsi(close)
@@ -83,13 +146,21 @@ class ProfitTakingEngine(BaseEngine):
         if not pd.isna(last_rsi) and last_rsi > self.rsi_overbought:
             signals.append(("RSI過熱", 2, f"RSI={last_rsi:.1f}"))
 
-        # 3. 量價背離 (2 分): 價格創新高但量萎縮
+        # 3. 量價背離 (2 分): 價格創 20 日高但預估全日量萎縮 (< 0.7x 均量)
         if len(close) >= 20:
             is_price_high = price >= float(close.tail(20).max())
-            avg_vol = float(volume.rolling(20).mean().iloc[-1])
+            avg_vol = float(volume.iloc[:-1].tail(20).mean()) if len(volume) > 20 else float(volume.rolling(20).mean().iloc[-1])
             cur_vol = float(volume.iloc[-1])
-            if is_price_high and avg_vol > 0 and cur_vol < avg_vol * 0.7:
-                signals.append(("量價背離", 2, f"新高但量={cur_vol/avg_vol:.1f}x均量"))
+            proj_vol = cur_vol
+            skip_vol = False
+            if is_intraday_tw:
+                scale = _tw_intraday_volume_scale(now_tw)
+                if scale is None:
+                    skip_vol = True
+                else:
+                    proj_vol = cur_vol * scale
+            if not skip_vol and is_price_high and avg_vol > 0 and proj_vol < avg_vol * 0.7:
+                signals.append(("量價背離", 2, f"新高但量={proj_vol/avg_vol:.1f}x均量"))
 
         # 4. 均線乖離過大 (2 分)
         ma50 = close.rolling(50).mean()
@@ -106,11 +177,46 @@ class ProfitTakingEngine(BaseEngine):
             if prev_above and now_below:
                 signals.append(("BB上軌回落", 1, f"BB上軌={float(bb_upper.iloc[-1]):.2f}"))
 
-        # 6. 漲幅達標 (1 分)
-        if unrealized_pct >= self.profit_target_pct:
+        # 6. 漲幅達標 (台股 15%/25% 階梯；美股 20%/30%)
+        tw_mode = is_tw_symbol(symbol) if symbol else False
+        trim_pct = self.tw_profit_trim_pct if tw_mode else min(0.20, self.profit_target_pct)
+        full_pct = self.tw_profit_target_pct if tw_mode else self.profit_target_pct
+        if unrealized_pct >= full_pct:
             signals.append(
-                ("漲幅達標", 1, f"+{unrealized_pct*100:.1f}%(目標{self.profit_target_pct*100:.0f}%)")
+                ("漲幅達標", 2, f"+{unrealized_pct*100:.1f}%(目標{full_pct*100:.0f}%)")
             )
+        elif unrealized_pct >= trim_pct:
+            signals.append(
+                ("波段達標", 1, f"+{unrealized_pct*100:.1f}%(減碼線{trim_pct*100:.0f}%)")
+            )
+
+        return signals
+
+    def evaluate_tw_defense(self, ohlcv, entry_price: float):
+        """
+        台股持倉防守線評估（補上無 LongTermEngine 監控的跌破風險提醒）。
+        回傳 [(signal_name, weight, detail)]
+        """
+        close = ohlcv["close"]
+        price = float(close.iloc[-1])
+        signals = []
+        if entry_price <= 0:
+            return signals
+
+        unrealized_pct = (price - entry_price) / entry_price
+        if unrealized_pct <= -self.tw_stop_loss_pct:
+            signals.append(
+                ("觸及停損線", 3, f"{unrealized_pct*100:.1f}%(停損-{self.tw_stop_loss_pct*100:.0f}%)")
+            )
+
+        ma50 = close.rolling(50).mean()
+        if len(close) >= 2 and not pd.isna(ma50.iloc[-1]) and not pd.isna(ma50.iloc[-2]):
+            if price < float(ma50.iloc[-1]) and float(close.iloc[-2]) < float(ma50.iloc[-2]):
+                signals.append(("連2日跌破MA50", 2, f"MA50={float(ma50.iloc[-1]):.2f}"))
+
+        ma250 = close.rolling(250).mean()
+        if not pd.isna(ma250.iloc[-1]) and price < float(ma250.iloc[-1]):
+            signals.append(("跌破年線", 2, f"MA250={float(ma250.iloc[-1]):.2f}"))
 
         return signals
 
@@ -242,7 +348,6 @@ class ProfitTakingEngine(BaseEngine):
                                     ohlcv[k].iloc[-1] = bar[k]
                             return ohlcv
         else:
-            # 美股：去掉今天尚未收盤的不完整 bar
             today = pd.Timestamp.now(tz="UTC").normalize()
             if df.index.tz is not None:
                 df = df[df.index.normalize() < today]
@@ -263,7 +368,20 @@ class ProfitTakingEngine(BaseEngine):
             return not is_tw_symbol(symbol)
         return True
 
-    def run_profit_scan(self, market_filter: str = None, use_realtime_tw: bool = False, quiet_if_empty: bool = False):
+    def _classify_profit_take_level(self, sigs, score: int) -> Optional[str]:
+        has_atr_stop = any(n == "ATR停利" for n, _, _ in sigs)
+        if score >= self.sell_notify_min or (has_atr_stop and score >= self.trim_notify_min):
+            return "FULL_EXIT"
+        if score >= self.trim_notify_min:
+            return "TRIM"
+        return None
+
+    def run_profit_scan(
+        self,
+        market_filter: str = None,
+        use_realtime_tw: bool = False,
+        quiet_if_empty: bool = False,
+    ):
         """獲利回收以 GCP 持倉為準,重新入場以 watchlist − 持倉 為準"""
         _ensure_file_handler()
         tag = "[TW]" if market_filter == "tw" else "[US]" if market_filter == "us" else ""
@@ -281,6 +399,8 @@ class ProfitTakingEngine(BaseEngine):
         )
 
         take_profit_alerts = []
+        trim_profit_alerts = []
+        defense_alerts = []
         add_position_alerts = []
         reentry_alerts = []
 
@@ -293,6 +413,8 @@ class ProfitTakingEngine(BaseEngine):
         for symbol in pbar:
             pbar.set_postfix_str(symbol)
             try:
+                tw_sym = is_tw_symbol(symbol)
+                intraday_tw = bool(tw_sym and use_realtime_tw)
                 ohlcv = self._load_ohlcv(
                     symbol, auto_fetch=True, use_realtime_tw=use_realtime_tw
                 )
@@ -301,31 +423,61 @@ class ProfitTakingEngine(BaseEngine):
                     continue
                 price = float(ohlcv["close"].iloc[-1])
                 entry_price = positions[symbol].get("entry_price")
+                entry_date = positions[symbol].get("entry_date")
                 shares = positions[symbol].get("shares")
                 if not entry_price or entry_price <= 0:
                     logger.warning(f"{symbol} 持倉缺 entry_price,跳過")
                     continue
 
-                sigs = self.evaluate_profit_take(ohlcv, entry_price)
+                sigs = self.evaluate_profit_take(
+                    ohlcv,
+                    entry_price,
+                    entry_date=entry_date,
+                    symbol=symbol,
+                    is_intraday_tw=intraday_tw,
+                )
                 score = sum(w for _, w, _ in sigs)
-                if score >= self.sell_notify_min:
-                    take_profit_alerts.append(
-                        {
-                            "symbol": symbol,
-                            "price": price,
-                            "entry": entry_price,
-                            "shares": shares,
-                            "score": score,
-                            "pnl_pct": (price - entry_price) / entry_price,
-                            "signals": sigs,
-                        }
-                    )
+                level = self._classify_profit_take_level(sigs, score)
+                item = {
+                    "symbol": symbol,
+                    "price": price,
+                    "entry": entry_price,
+                    "shares": shares,
+                    "score": score,
+                    "pnl_pct": (price - entry_price) / entry_price,
+                    "signals": sigs,
+                }
+                if level == "FULL_EXIT":
+                    take_profit_alerts.append(item)
+                elif level == "TRIM":
+                    trim_profit_alerts.append(item)
+
                 cur = _currency_prefix(symbol)
                 logger.info(
                     f"{symbol:8s} | 持倉 {cur}{entry_price:.2f}→{cur}{price:.2f} "
                     f"({(price-entry_price)/entry_price*100:+.1f}%) | "
-                    f"PT_SELL={score} | {[n for n, _, _ in sigs]}"
+                    f"PT_SELL={score}({level or '-'}) | {[n for n, _, _ in sigs]}"
                 )
+
+                # 台股防守線檢查（停損 / 均線破位）
+                if tw_sym:
+                    def_sigs = self.evaluate_tw_defense(ohlcv, entry_price)
+                    def_score = sum(w for _, w, _ in def_sigs)
+                    if def_score >= 3:
+                        defense_alerts.append(
+                            {
+                                "symbol": symbol,
+                                "price": price,
+                                "entry": entry_price,
+                                "shares": shares,
+                                "score": def_score,
+                                "pnl_pct": (price - entry_price) / entry_price,
+                                "signals": def_sigs,
+                            }
+                        )
+                        logger.info(
+                            f"{symbol:8s} | 台股防守 DEFENSE={def_score} | {[n for n, _, _ in def_sigs]}"
+                        )
 
                 add_sigs = self.evaluate_reentry(ohlcv)
                 add_score = sum(w for _, w, _ in add_sigs)
@@ -382,10 +534,10 @@ class ProfitTakingEngine(BaseEngine):
 
         prefix = f"[PROFIT]{tag}" if tag else "[PROFIT]"
 
-        if take_profit_alerts:
-            take_profit_alerts.sort(key=lambda x: x["score"], reverse=True)
+        def _format_pos_lines(alerts, icon):
+            alerts.sort(key=lambda x: x["score"], reverse=True)
             lines = []
-            for a in take_profit_alerts:
+            for a in alerts:
                 cur = _currency_prefix(a["symbol"])
                 details = " + ".join(f"{n}({d})" for n, _, d in a["signals"])
                 shares_str = ""
@@ -393,23 +545,31 @@ class ProfitTakingEngine(BaseEngine):
                     pnl_amt = (a["price"] - a["entry"]) * float(a["shares"])
                     shares_str = f" | {float(a['shares']):g}股 損益 {cur}{pnl_amt:+,.2f}"
                 lines.append(
-                    f"💰 **{a['symbol']}** Score:{a['score']} | "
+                    f"{icon} **{a['symbol']}** Score:{a['score']} | "
                     f"{cur}{a['entry']:.2f}→{cur}{a['price']:.2f} ({a['pnl_pct']*100:+.1f}%){shares_str}\n"
                     f"  _{details}_"
                 )
-            self.send_discord(f"{prefix} 💰 獲利回收提醒", "\n\n".join(lines), color=0xF39C12)
+            return "\n\n".join(lines)
+
+        if take_profit_alerts:
+            self.send_discord(
+                f"{prefix} 💰 明確獲利了結提醒", _format_pos_lines(take_profit_alerts, "💰"), color=0xE67E22
+            )
+
+        if trim_profit_alerts:
+            self.send_discord(
+                f"{prefix} 🔥 過熱分批減碼提醒", _format_pos_lines(trim_profit_alerts, "🔥"), color=0xF39C12
+            )
+
+        if defense_alerts:
+            self.send_discord(
+                f"{prefix} 🛡️ 防守停損提醒", _format_pos_lines(defense_alerts, "🛡️"), color=0xE74C3C
+            )
 
         if add_position_alerts:
-            add_position_alerts.sort(key=lambda x: x["score"], reverse=True)
-            lines = []
-            for a in add_position_alerts:
-                cur = _currency_prefix(a["symbol"])
-                details = " + ".join(f"{n}({d})" for n, _, d in a["signals"])
-                lines.append(
-                    f"➕ **{a['symbol']}** Score:{a['score']} | "
-                    f"持倉{cur}{a['entry']:.2f} 現價{cur}{a['price']:.2f} ({a['pnl_pct']*100:+.1f}%)\n  _{details}_"
-                )
-            self.send_discord(f"{prefix} ➕ 加倉機會提醒", "\n\n".join(lines), color=0x3498DB)
+            self.send_discord(
+                f"{prefix} ➕ 加倉機會提醒", _format_pos_lines(add_position_alerts, "➕"), color=0x3498DB
+            )
 
         if reentry_alerts:
             reentry_alerts.sort(key=lambda x: x["score"], reverse=True)
@@ -420,7 +580,10 @@ class ProfitTakingEngine(BaseEngine):
                 lines.append(f"🔄 **{a['symbol']}** Score:{a['score']} | {cur}{a['price']:.2f}\n  _{details}_")
             self.send_discord(f"{prefix} 🔄 重新入場提醒", "\n\n".join(lines), color=0x2ECC71)
 
-        if not quiet_if_empty or take_profit_alerts or add_position_alerts or reentry_alerts:
+        has_any = any(
+            [take_profit_alerts, trim_profit_alerts, defense_alerts, add_position_alerts, reentry_alerts]
+        )
+        if not quiet_if_empty or has_any:
             self.send_discord(f"{prefix} 獲利策略", "\n\n掃描完成")
         logger.info("========== 掃描結束 ==========")
 
