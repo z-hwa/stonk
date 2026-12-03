@@ -477,9 +477,11 @@ class TwDataFetcher:
         # --- Annual Cashflows (5Y OCF / CapEx / FCF / EPS) ---
         annual_rows: List[Dict[str, Any]] = []
         pe_samples: List[float] = []
+        shares_outstanding = _parse_float(info.get("sharesOutstanding"))
         try:
             ann_cf = ticker.cashflow
             ann_inc = ticker.income_stmt
+            ann_bs = ticker.balance_sheet
 
             def _find_series(df, keys):
                 if df is None or df.empty:
@@ -499,6 +501,7 @@ class TwDataFetcher:
                 ann_inc, ["Net Income", "Net Income Common Stockholders"]
             )
             eps_s = _find_series(ann_inc, ["Diluted EPS", "Basic EPS"])
+            shares_s = _find_series(ann_bs, ["Ordinary Shares Number", "Share Issued"])
 
             years_seen = set()
             for s in (ocf_s, fcf_s, ni_s, eps_s):
@@ -522,6 +525,10 @@ class TwDataFetcher:
                     fcf_v = ocf_v - abs(capex_v)
                 ni_v = _val_for_yr(ni_s)
                 eps_v = _val_for_yr(eps_s)
+                if eps_v is None and ni_v is not None:
+                    yr_shares = _val_for_yr(shares_s) or shares_outstanding
+                    if yr_shares and yr_shares > 0:
+                        eps_v = round(ni_v / yr_shares, 2)
 
                 avg_pe = None
                 yr_prices = close_ser[close_ser.index.year == yr]
@@ -617,6 +624,7 @@ class TwDataFetcher:
             ar_m = _q_lookup(q_bs, ["Accounts Receivable", "Receivables"])
             inv_m = _q_lookup(q_bs, ["Inventory"])
             ap_m = _q_lookup(q_bs, ["Accounts Payable", "Payables"])
+            shares_m = _q_lookup(q_bs, ["Ordinary Shares Number", "Share Issued"])
 
             all_periods = sorted(
                 set(rev_m) | set(ni_m) | set(ca_m) | set(ocf_m), reverse=True
@@ -634,6 +642,11 @@ class TwDataFetcher:
                 if gp is None and rev is not None and cogs is not None:
                     gp = rev - cogs
                 ni = _gv(ni_m)
+                q_eps = _gv(eps_m)
+                if q_eps is None and ni is not None:
+                    q_shares = _gv(shares_m) or shares_outstanding
+                    if q_shares and q_shares > 0:
+                        q_eps = round(ni / q_shares, 2)
                 ocf = _gv(ocf_m)
                 capex = _gv(capex_m)
                 fcf = _gv(fcf_m)
@@ -655,7 +668,7 @@ class TwDataFetcher:
                         "gross_profit": gp,
                         "op_income": _gv(op_m),
                         "net_income": ni,
-                        "eps": _gv(eps_m),
+                        "eps": q_eps,
                         "ocf": ocf,
                         "capex": capex,
                         "fcf": fcf,

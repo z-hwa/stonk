@@ -9,6 +9,8 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from discord_bot import (
+    _chunk_discord_text,
+    format_markdown_for_discord,
     format_positions_text,
     format_quotes_text,
     format_watchlist_text,
@@ -64,6 +66,30 @@ class TestDiscordBotHelpers(unittest.TestCase):
         self.assertIn("NT$1165.00", q_txt)
         self.assertIn("+3.56%", q_txt)
         self.assertIn("查無報價", q_txt)
+
+    def test_discord_markdown_conversion_and_chunking(self):
+        raw = (
+            "## 一階篩選\n"
+            "#### 小標題\n"
+            "---\n"
+            "| 代號名稱 | 參考股價 | 判定結果 |\n"
+            "| :--- | :---: | :--- |\n"
+            "| **2308 台達電** | 1235.0 | **【晉級】** |\n"
+            "| 3034 聯詠 | 451.5 | **【淘汰】** |\n"
+        )
+        converted = format_markdown_for_discord(raw)
+        self.assertNotIn("| :---", converted)
+        self.assertNotIn("####", converted)
+        self.assertNotIn("\n---\n", converted)
+        self.assertIn("**小標題**", converted)
+        self.assertIn("• **2308 台達電** — 參考股價: 1235.0 | 判定結果: **【晉級】**", converted)
+        self.assertIn("• **3034 聯詠**", converted)
+
+        fenced = "```text\n" + ("line1234567890\n" * 20) + "```"
+        chunks = _chunk_discord_text(fenced, limit=120)
+        self.assertGreater(len(chunks), 1)
+        for c in chunks:
+            self.assertEqual(c.count("```") % 2, 0)
 
 
 if __name__ == "__main__":

@@ -108,19 +108,126 @@ def _truncate_discord(text: str, limit: int = 1900) -> str:
     return text[: limit - 20] + "\n...（內容過長已截斷）"
 
 
+def _parse_pipe_row(line: str) -> List[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in stripped.split("|")]
+
+
+def _is_table_separator(line: str) -> bool:
+    cells = _parse_pipe_row(line)
+    if not cells:
+        return False
+    return all(re.fullmatch(r":?-{2,}:?", c) is not None for c in cells)
+
+
+def format_markdown_for_discord(text: str) -> str:
+    """
+    Convert standard GFM Markdown (pipe tables, H4+, horizontal rules) into
+    Discord-friendly Markdown (headings up to ###, bold, inline code, bullet cards).
+    """
+    lines = text.splitlines()
+    out: List[str] = []
+    i = 0
+    in_code = False
+
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+
+        if stripped.startswith("```"):
+            in_code = not in_code
+            out.append(line)
+            i += 1
+            continue
+
+        if in_code:
+            out.append(line)
+            i += 1
+            continue
+
+        # Convert GFM pipe table block into readable Discord bullet cards
+        if (
+            "|" in line
+            and i + 1 < len(lines)
+            and "|" in lines[i + 1]
+            and _is_table_separator(lines[i + 1])
+        ):
+            headers = _parse_pipe_row(line)
+            i += 2  # skip header + separator
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                row_cells = _parse_pipe_row(lines[i])
+                if not row_cells:
+                    i += 1
+                    continue
+                title = row_cells[0] if row_cells else ""
+                if title and not title.startswith("**"):
+                    title = f"**{title}**"
+                details = []
+                for idx in range(1, min(len(headers), len(row_cells))):
+                    hdr = headers[idx].strip("* ")
+                    val = row_cells[idx]
+                    if not val or val == "-":
+                        continue
+                    details.append(f"{hdr}: {val}")
+                out.append(f"• {title} — " + " | ".join(details) if details else f"• {title}")
+                i += 1
+            out.append("")
+            continue
+
+        # Discord only renders H1..H3; convert H4..H6 to bold lines
+        h_match = re.match(r"^#{4,6}\s+(.+)$", stripped)
+        if h_match:
+            title = h_match.group(1).strip("* ")
+            out.append(f"**{title}**")
+            i += 1
+            continue
+
+        # Standalone horizontal rules break Discord rendering or create Setext headings
+        if re.fullmatch(r"[-*_]{3,}", stripped):
+            if out and out[-1] != "":
+                out.append("")
+            i += 1
+            continue
+
+        out.append(line)
+        i += 1
+
+    # Collapse excessive blank lines
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+    return cleaned
+
+
 def _chunk_discord_text(text: str, limit: int = 1900) -> List[str]:
     if len(text) <= limit:
         return [text]
     chunks: List[str] = []
     remaining = text
+    open_fence = ""
+
     while len(remaining) > limit:
-        split_at = remaining.rfind("\n", 0, limit)
+        max_body = limit - (len(open_fence) + 5 if open_fence else 5)
+        split_at = remaining.rfind("\n", 0, max_body)
         if split_at <= 0:
-            split_at = limit
-        chunks.append(remaining[:split_at])
+            split_at = max_body
+        part = remaining[:split_at]
         remaining = remaining[split_at:].lstrip("\n")
+
+        if open_fence:
+            part = f"{open_fence}\n{part}"
+            open_fence = ""
+
+        fence_lines = [ln.strip() for ln in part.splitlines() if ln.strip().startswith("```")]
+        if len(fence_lines) % 2 == 1:
+            open_fence = fence_lines[-1]
+            part = f"{part}\n```"
+        chunks.append(part)
+
     if remaining:
-        chunks.append(remaining)
+        chunks.append(f"{open_fence}\n{remaining}" if open_fence else remaining)
     return chunks
 
 
@@ -307,7 +414,7 @@ def create_bot():
 
             analyst = TwLLMAnalyst()
             if use_llm and analyst.api_key:
-                llm_res = analyst.analyze(res, industry=industry)
+                llm_res = analyst.analyze(res, industry=industry, discord_format=True)
                 if llm_res.get("ok"):
                     usage = llm_res.get("usage", {})
                     badge = "📦 快取" if llm_res.get("cached") else f"🤖 {llm_res.get('model', analyst.model)}"
@@ -315,7 +422,7 @@ def create_bot():
                         f"**台股三個月週期 LLM 分析報告** ({badge} | "
                         f"今日額度 `{usage.get('daily_count', '?')}/{usage.get('daily_limit', '?')}`)\n"
                     )
-                    return header + llm_res["text"]
+                    return header + format_markdown_for_discord(llm_res["text"])
                 llm_note = f"\n\n⚠️ **LLM 未執行**：{llm_res.get('error')}"
             elif use_llm:
                 llm_note = "\n\nℹ️ 尚未設定 `GEMINI_API_KEY`，目前僅顯示量化篩選結果。"

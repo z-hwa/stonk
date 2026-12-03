@@ -142,10 +142,17 @@ class TwLLMAnalyst:
         os.replace(tmp, self.state_path)
 
     @staticmethod
-    def _make_cache_key(industry: Optional[str], compact_data: Dict[str, Any]) -> str:
+    def _make_cache_key(
+        industry: Optional[str], compact_data: Dict[str, Any], discord_format: bool = False
+    ) -> str:
         promoted = compact_data.get("stage1", {}).get("promoted_codes", [])
         payload_sig = json.dumps(
-            {"industry": industry or "", "promoted": promoted, "s2": compact_data.get("stage2")},
+            {
+                "industry": industry or "",
+                "promoted": promoted,
+                "s2": compact_data.get("stage2"),
+                "discord_format": discord_format,
+            },
             sort_keys=True,
             ensure_ascii=False,
         )
@@ -156,6 +163,7 @@ class TwLLMAnalyst:
         pipeline: Dict[str, Any],
         industry: Optional[str] = None,
         use_cache: bool = True,
+        discord_format: bool = False,
     ) -> Dict[str, Any]:
         """
         Run LLM analysis on pre-fetched ``pipeline`` data using the standard prompt.
@@ -171,10 +179,18 @@ class TwLLMAnalyst:
             }
 
         compact = _compact_pipeline_payload(pipeline)
-        cache_key = self._make_cache_key(industry, compact)
+        cache_key = self._make_cache_key(industry, compact, discord_format=discord_format)
         prompt_text = load_standard_prompt(industry=industry, prompt_path=self.prompt_path)
+        format_note = ""
+        if discord_format:
+            format_note = (
+                "\n\n### 【Discord 排版格式規範（務必遵守）】\n"
+                "- 此次輸出將直接發送到 Discord 聊天室，**請勿使用 Markdown 表格語法（`| ... |` 與 `|---|`）**、"
+                "**請勿使用 `####` 四級以上標題**、**請勿使用 `---` 分隔線**（Discord 會直接顯示成純文字）。\n"
+                "- 請改用 `#` / `##` / `###` 標題、`**粗體**`、`` `數字代碼` `` 與 `•` 條列卡片呈現每檔標的與四大維度體檢，精簡清晰。\n"
+            )
         full_input = (
-            f"{prompt_text}\n\n"
+            f"{prompt_text}{format_note}\n\n"
             "---\n"
             "### 系統已調閱之真實公開市場與財報數據（請嚴格以此數據為準，不可編造數字）\n"
             f"```json\n{json.dumps(compact, ensure_ascii=False, indent=2)}\n```"
