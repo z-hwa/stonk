@@ -6,6 +6,10 @@ import os
 import sys
 from typing import List, Optional
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 from tw_stock.db import TwStockDB
 from tw_stock.fetcher import TwDataFetcher
 from tw_stock.llm_analyst import run_tw_llm_analysis

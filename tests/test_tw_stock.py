@@ -321,7 +321,7 @@ class TestTwLLMAnalystProtection(unittest.TestCase):
             fb_analyst = TwLLMAnalyst(
                 api_key="dummy-key",
                 model="gemini-3.5-flash",
-                fallback_models="gemini-2.5-flash",
+                fallback_models="gemini-3.5-flash-lite,gemini-3.6-flash",
                 state_path=state_fb,
             )
             resp_503 = MagicMock(
@@ -337,7 +337,7 @@ class TestTwLLMAnalystProtection(unittest.TestCase):
             with patch("tw_stock.llm_analyst.requests.post", side_effect=[resp_503, resp_ok]) as fb_mock:
                 res_fb = fb_analyst.analyze(sample_pipeline, industry="半導體", use_cache=False)
                 self.assertTrue(res_fb["ok"])
-                self.assertEqual(res_fb["model"], "gemini-2.5-flash")
+                self.assertEqual(res_fb["model"], "gemini-3.5-flash-lite")
                 self.assertEqual(fb_mock.call_count, 2)
 
 

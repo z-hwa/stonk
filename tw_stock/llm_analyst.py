@@ -96,7 +96,11 @@ class TwLLMAnalyst:
     ):
         self.api_key = (os.getenv("GEMINI_API_KEY", "") if api_key is None else api_key).strip()
         self.model = (os.getenv("GEMINI_MODEL", "gemini-3.5-flash") if model is None else model).strip()
-        fb_raw = os.getenv("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash") if fallback_models is None else fallback_models
+        fb_raw = (
+            os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.5-flash-lite,gemini-3.6-flash")
+            if fallback_models is None
+            else fallback_models
+        )
         self.fallback_models = [
             m.strip() for m in fb_raw.split(",") if m.strip() and m.strip() != self.model
         ]
@@ -235,7 +239,7 @@ class TwLLMAnalyst:
                     "usage": {"daily_count": state["count"], "daily_limit": self.daily_limit},
                 }
 
-            models_to_try = [self.model] + self.fallback_models[:1]
+            models_to_try = [self.model] + self.fallback_models[:2]
             body = {
                 "contents": [{"parts": [{"text": full_input}]}],
                 "generationConfig": {
@@ -279,8 +283,8 @@ class TwLLMAnalyst:
                 print(f"Gemini API error ({resp.status_code}, model={candidate_model}): {err_msg[:200]}")
                 last_error = f"Gemini API ({candidate_model}) HTTP {resp.status_code}: {err_msg[:120]}"
 
-                # Only fall back on transient overload / rate limit (503 / 429)
-                if resp.status_code not in (429, 503) or idx == len(models_to_try) - 1:
+                # Fall back on transient overload / rate limit (503 / 429) or deprecated model (404)
+                if resp.status_code not in (404, 429, 503) or idx == len(models_to_try) - 1:
                     break
 
             if not text:

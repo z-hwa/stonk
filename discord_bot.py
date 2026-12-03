@@ -343,7 +343,7 @@ def create_bot():
             return "\n".join(lines) + llm_note
 
         msg = await asyncio.to_thread(_run)
-        for chunk in _chunk_discord_text(msg)[:5]:
+        for chunk in _chunk_discord_text(msg)[:8]:
             await interaction.followup.send(chunk)
 
     @tree.command(name="scan_now", description="立即執行一次獲利回收掃描（結果會發送到通知頻道）")
