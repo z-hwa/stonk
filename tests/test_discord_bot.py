@@ -73,10 +73,10 @@ class TestDiscordBotHelpers(unittest.TestCase):
             "## 一階篩選\n"
             "#### 小標題\n"
             "---\n"
-            "| 代號名稱 | 參考股價 | 判定結果 |\n"
-            "| :--- | :---: | :--- |\n"
-            "| **2308 台達電** | 1235.0 | **【晉級】** |\n"
-            "| 3034 聯詠 | 451.5 | **【淘汰】** |\n"
+            "| 代號 | 名稱 | 評級 | 安全邊際區間 | 三個月內關鍵催化劑 | 風險失效條件 |\n"
+            "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
+            "| `2308` | 台達電 | 首選配置 | `1150-1200` | AI液冷出貨放量、Q4營收續創新高與毛利率回穩 | 宏觀經濟急速冷凍、大客戶拉貨遞延 |\n"
+            "| `1519` | 華城 | 首選配置 | `520-550` | 北美強韌電網拉貨、年底交貨認列衝刺 | 美國電網政策轉向、交期進一步延後 |\n"
         )
         converted = format_markdown_for_discord(raw)
         self.assertNotIn("| :---", converted)
@@ -84,8 +84,9 @@ class TestDiscordBotHelpers(unittest.TestCase):
         self.assertNotIn("\n---\n", converted)
         self.assertIn("**小標題**", converted)
         self.assertIn("```text", converted)
-        self.assertIn("2308 台達電", converted)
-        self.assertIn("3034 聯詠", converted)
+        self.assertNotIn("`2308`  台達電", converted)
+        self.assertIn("AI液冷出貨放量、Q4營收續創新高與毛利率回穩", converted)
+        self.assertIn("美國電網政策轉向、交期進一步延後", converted)
 
         s1_text = format_stage1_discord_embed_text(
             {

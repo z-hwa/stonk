@@ -161,9 +161,9 @@ def format_aligned_table(
 ) -> str:
     """Format rows into a CJK-width-aligned monospace table inside a ```text block."""
     right_cols = right_align_cols or set()
-    clean_headers = [_truncate_display(h.strip("* "), max_col_width) for h in headers]
+    clean_headers = [_truncate_display(h.replace("**", "").replace("`", "").strip(), max_col_width) for h in headers]
     clean_rows = [
-        [_truncate_display(c.replace("**", "").strip(), max_col_width) for c in row]
+        [_truncate_display(c.replace("**", "").replace("`", "").strip(), max_col_width) for c in row]
         for row in rows
     ]
 
@@ -183,6 +183,69 @@ def format_aligned_table(
     sep = "  ".join("-" * w for w in widths)
     body = [_fmt_row(clean_headers), sep] + [_fmt_row(r) for r in clean_rows]
     return "```text\n" + "\n".join(body) + "\n```"
+
+
+def _format_table_with_full_details(
+    headers: List[str],
+    rows: List[List[str]],
+    right_align_cols: Optional[Set[int]] = None,
+    short_col_threshold: int = 22,
+) -> str:
+    """
+    Render short columns as an aligned ```text``` table and expand any wide
+    narrative columns underneath each row so nothing gets truncated with '…'.
+    """
+    clean_headers = [h.replace("**", "").replace("`", "").strip() for h in headers]
+    clean_rows = [
+        [c.replace("**", "").strip() for c in row]
+        for row in rows
+    ]
+
+    num_cols = len(clean_headers)
+    col_max_widths = [_display_width(h) for h in clean_headers]
+    for r in clean_rows:
+        for idx in range(min(num_cols, len(r))):
+            plain = r[idx].replace("`", "")
+            col_max_widths[idx] = max(col_max_widths[idx], _display_width(plain))
+
+    short_cols = [
+        idx for idx in range(num_cols) if col_max_widths[idx] <= short_col_threshold or idx < 2
+    ]
+    long_cols = [idx for idx in range(num_cols) if idx not in short_cols]
+
+    if not long_cols:
+        return format_aligned_table(
+            clean_headers, clean_rows, right_align_cols=right_align_cols, max_col_width=short_col_threshold
+        )
+
+    short_headers = [clean_headers[idx] for idx in short_cols]
+    short_rows = [
+        [r[idx] if idx < len(r) else "" for idx in short_cols]
+        for r in clean_rows
+    ]
+    remapped_right = {
+        new_i for new_i, old_i in enumerate(short_cols) if right_align_cols and old_i in right_align_cols
+    }
+    blocks = [
+        format_aligned_table(
+            short_headers,
+            short_rows,
+            right_align_cols=remapped_right,
+            max_col_width=max(short_col_threshold, 26),
+        )
+    ]
+
+    for r in clean_rows:
+        label_parts = [r[idx].replace("`", "") for idx in short_cols[:2] if idx < len(r) and r[idx]]
+        title = " ".join(label_parts)
+        detail_lines = []
+        for idx in long_cols:
+            if idx < len(r) and r[idx] and r[idx] != "-":
+                detail_lines.append(f"• **{clean_headers[idx]}**：{r[idx]}")
+        if detail_lines:
+            blocks.append(f"**{title}**\n" + "\n".join(detail_lines))
+
+    return "\n".join(blocks)
 
 
 def format_stage1_discord_embed_text(stage1: dict) -> str:
@@ -273,11 +336,11 @@ def format_markdown_for_discord(text: str) -> str:
                 i += 1
             if table_rows:
                 out.append(
-                    format_aligned_table(
+                    _format_table_with_full_details(
                         headers,
                         table_rows,
                         right_align_cols=right_cols,
-                        max_col_width=22,
+                        short_col_threshold=22,
                     )
                 )
             continue
