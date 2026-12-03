@@ -316,6 +316,30 @@ class TestTwLLMAnalystProtection(unittest.TestCase):
                 self.assertIn("上限", res_limit["error"])
                 self.assertEqual(post_mock.call_count, 2)
 
+            # 3. 503 overload automatically falls back once to fallback model without losing quota
+            state_fb = os.path.join(tmp, "_llm_state_fb.json")
+            fb_analyst = TwLLMAnalyst(
+                api_key="dummy-key",
+                model="gemini-3.5-flash",
+                fallback_models="gemini-2.5-flash",
+                state_path=state_fb,
+            )
+            resp_503 = MagicMock(
+                ok=False,
+                status_code=503,
+                json=lambda: {"error": {"message": "high demand"}},
+                text="high demand",
+            )
+            resp_ok = MagicMock(
+                ok=True,
+                json=lambda: {"candidates": [{"content": {"parts": [{"text": "備援報告"}]}}]},
+            )
+            with patch("tw_stock.llm_analyst.requests.post", side_effect=[resp_503, resp_ok]) as fb_mock:
+                res_fb = fb_analyst.analyze(sample_pipeline, industry="半導體", use_cache=False)
+                self.assertTrue(res_fb["ok"])
+                self.assertEqual(res_fb["model"], "gemini-2.5-flash")
+                self.assertEqual(fb_mock.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

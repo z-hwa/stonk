@@ -90,20 +90,32 @@ class TwLLMAnalyst:
         self,
         api_key: Optional[str] = None,
         model: Optional[str] = None,
+        fallback_models: Optional[str] = None,
         state_path: Optional[str] = None,
         prompt_path: Optional[str] = None,
     ):
         self.api_key = (os.getenv("GEMINI_API_KEY", "") if api_key is None else api_key).strip()
         self.model = (os.getenv("GEMINI_MODEL", "gemini-3.5-flash") if model is None else model).strip()
+        fb_raw = os.getenv("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash") if fallback_models is None else fallback_models
+        self.fallback_models = [
+            m.strip() for m in fb_raw.split(",") if m.strip() and m.strip() != self.model
+        ]
         self.daily_limit = int(os.getenv("GEMINI_DAILY_LIMIT", "5"))
         self.min_interval_sec = int(os.getenv("GEMINI_MIN_INTERVAL_SEC", "300"))
+        self.error_cooldown_sec = int(os.getenv("GEMINI_ERROR_COOLDOWN_SEC", "30"))
         self.cache_hours = float(os.getenv("GEMINI_CACHE_HOURS", "12"))
         self.state_path = state_path or DEFAULT_STATE_PATH
         self.prompt_path = prompt_path or DEFAULT_PROMPT_PATH
 
     def _load_state(self) -> Dict[str, Any]:
         if not os.path.exists(self.state_path):
-            return {"date": datetime.now(timezone.utc).strftime("%Y-%m-%d"), "count": 0, "last_call_ts": 0.0, "cache": {}}
+            return {
+                "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                "count": 0,
+                "last_call_ts": 0.0,
+                "last_error_ts": 0.0,
+                "cache": {},
+            }
         try:
             with open(self.state_path, "r", encoding="utf-8") as f:
                 st = json.load(f)
@@ -114,6 +126,7 @@ class TwLLMAnalyst:
             st["date"] = today
             st["count"] = 0
         st.setdefault("last_call_ts", 0.0)
+        st.setdefault("last_error_ts", 0.0)
         st.setdefault("cache", {})
         return st
 
@@ -199,7 +212,7 @@ class TwLLMAnalyst:
                     "usage": {"daily_count": state["count"], "daily_limit": self.daily_limit},
                 }
 
-            # 3. Cooldown protection
+            # 3. Cooldown protection (success cooldown & brief error cooldown)
             elapsed = now_ts - float(state.get("last_call_ts", 0.0))
             if state["last_call_ts"] > 0 and elapsed < self.min_interval_sec:
                 wait_sec = int(self.min_interval_sec - elapsed)
@@ -211,12 +224,18 @@ class TwLLMAnalyst:
                     "usage": {"daily_count": state["count"], "daily_limit": self.daily_limit},
                 }
 
-            # Record attempt timestamp & count before network call to prevent burst retries on error
-            state["count"] += 1
-            state["last_call_ts"] = now_ts
-            self._save_state(state)
+            err_elapsed = now_ts - float(state.get("last_error_ts", 0.0))
+            if state["last_error_ts"] > 0 and err_elapsed < self.error_cooldown_sec:
+                wait_sec = int(self.error_cooldown_sec - err_elapsed)
+                return {
+                    "ok": False,
+                    "text": "",
+                    "cached": False,
+                    "error": f"上游 API 剛發生暫時性異常，請於 {wait_sec} 秒後再試。",
+                    "usage": {"daily_count": state["count"], "daily_limit": self.daily_limit},
+                }
 
-            url = _GEMINI_API_URL.format(model=self.model)
+            models_to_try = [self.model] + self.fallback_models[:1]
             body = {
                 "contents": [{"parts": [{"text": full_input}]}],
                 "generationConfig": {
@@ -224,41 +243,62 @@ class TwLLMAnalyst:
                     "maxOutputTokens": 4096,
                 },
             }
-            resp = requests.post(
-                url,
-                headers={
-                    "x-goog-api-key": self.api_key,
-                    "Content-Type": "application/json",
-                },
-                json=body,
-                timeout=60,
-            )
-            if not resp.ok:
-                logger.warning("Gemini API error (%s): %s", resp.status_code, resp.text[:300])
-                return {
-                    "ok": False,
-                    "text": "",
-                    "cached": False,
-                    "error": f"Gemini API 回應異常 (HTTP {resp.status_code})",
-                    "usage": {"daily_count": state["count"], "daily_limit": self.daily_limit},
-                }
 
-            data = resp.json()
-            candidates = data.get("candidates") or []
-            parts = (candidates[0].get("content") or {}).get("parts") or [] if candidates else []
-            text = "".join(p.get("text", "") for p in parts).strip()
+            used_model = self.model
+            text = ""
+            last_error = "Gemini API 回應異常"
+
+            for idx, candidate_model in enumerate(models_to_try):
+                used_model = candidate_model
+                url = _GEMINI_API_URL.format(model=candidate_model)
+                resp = requests.post(
+                    url,
+                    headers={
+                        "x-goog-api-key": self.api_key,
+                        "Content-Type": "application/json",
+                    },
+                    json=body,
+                    timeout=60,
+                )
+                if resp.ok:
+                    data = resp.json()
+                    candidates = data.get("candidates") or []
+                    parts = (candidates[0].get("content") or {}).get("parts") or [] if candidates else []
+                    text = "".join(p.get("text", "") for p in parts).strip()
+                    if text:
+                        break
+                    last_error = f"{candidate_model} 回傳內容為空"
+                    continue
+
+                err_msg = ""
+                try:
+                    err_msg = (resp.json().get("error") or {}).get("message", "")
+                except Exception:
+                    err_msg = resp.text[:150]
+                logger.warning("Gemini API error (%s, model=%s): %s", resp.status_code, candidate_model, err_msg[:200])
+                print(f"Gemini API error ({resp.status_code}, model={candidate_model}): {err_msg[:200]}")
+                last_error = f"Gemini API ({candidate_model}) HTTP {resp.status_code}: {err_msg[:120]}"
+
+                # Only fall back on transient overload / rate limit (503 / 429)
+                if resp.status_code not in (429, 503) or idx == len(models_to_try) - 1:
+                    break
+
             if not text:
+                state["last_error_ts"] = time.time()
+                self._save_state(state)
                 return {
                     "ok": False,
                     "text": "",
                     "cached": False,
-                    "error": "Gemini API 回傳內容為空",
+                    "error": last_error,
                     "usage": {"daily_count": state["count"], "daily_limit": self.daily_limit},
                 }
 
-            # Prune cache to last 10 entries to keep state file small
+            # Record successful call & cache
+            state["count"] += 1
+            state["last_call_ts"] = time.time()
             cache_map = state["cache"]
-            cache_map[cache_key] = {"ts": now_ts, "text": text}
+            cache_map[cache_key] = {"ts": state["last_call_ts"], "text": text}
             if len(cache_map) > 10:
                 oldest_keys = sorted(cache_map.keys(), key=lambda k: cache_map[k].get("ts", 0))[:-10]
                 for k in oldest_keys:
@@ -268,6 +308,7 @@ class TwLLMAnalyst:
             return {
                 "ok": True,
                 "text": text,
+                "model": used_model,
                 "cached": False,
                 "error": None,
                 "usage": {"daily_count": state["count"], "daily_limit": self.daily_limit},

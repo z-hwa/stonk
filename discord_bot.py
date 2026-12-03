@@ -310,7 +310,7 @@ def create_bot():
                 llm_res = analyst.analyze(res, industry=industry)
                 if llm_res.get("ok"):
                     usage = llm_res.get("usage", {})
-                    badge = "📦 快取" if llm_res.get("cached") else "🤖 即時分析"
+                    badge = "📦 快取" if llm_res.get("cached") else f"🤖 {llm_res.get('model', analyst.model)}"
                     header = (
                         f"**台股三個月週期 LLM 分析報告** ({badge} | "
                         f"今日額度 `{usage.get('daily_count', '?')}/{usage.get('daily_limit', '?')}`)\n"
