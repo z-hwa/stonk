@@ -88,7 +88,7 @@ DISCORD_NOTIFY_CHANNEL_ID=定時通知頻道ID
 
 ```env
 GEMINI_API_KEY=你的Gemini_API_Key
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.5-flash
 GEMINI_DAILY_LIMIT=5          # 每日上限 (防爆額度)
 GEMINI_MIN_INTERVAL_SEC=300   # 兩次呼叫最短冷卻秒數
 GEMINI_CACHE_HOURS=12         # 同批資料快取時數 (省流量)

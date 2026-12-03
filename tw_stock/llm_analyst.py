@@ -94,7 +94,7 @@ class TwLLMAnalyst:
         prompt_path: Optional[str] = None,
     ):
         self.api_key = (os.getenv("GEMINI_API_KEY", "") if api_key is None else api_key).strip()
-        self.model = (os.getenv("GEMINI_MODEL", "gemini-2.5-flash") if model is None else model).strip()
+        self.model = (os.getenv("GEMINI_MODEL", "gemini-3.5-flash") if model is None else model).strip()
         self.daily_limit = int(os.getenv("GEMINI_DAILY_LIMIT", "5"))
         self.min_interval_sec = int(os.getenv("GEMINI_MIN_INTERVAL_SEC", "300"))
         self.cache_hours = float(os.getenv("GEMINI_CACHE_HOURS", "12"))
