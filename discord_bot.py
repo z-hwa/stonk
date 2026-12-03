@@ -584,7 +584,11 @@ def create_bot():
                 llm_res = analyst.analyze(res, industry=industry, discord_format=True)
                 if llm_res.get("ok"):
                     usage = llm_res.get("usage", {})
-                    badge = "📦 快取" if llm_res.get("cached") else f"🤖 {llm_res.get('model', analyst.model)}"
+                    badge = (
+                        f"📦 {llm_res.get('fallback_note') or '快取'}"
+                        if llm_res.get("cached")
+                        else f"🤖 {llm_res.get('model', analyst.model)}"
+                    )
                     llm_info = {
                         "ok": True,
                         "text": format_markdown_for_discord(llm_res["text"]),

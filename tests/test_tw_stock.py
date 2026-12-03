@@ -288,17 +288,27 @@ class TestTwLLMAnalystProtection(unittest.TestCase):
                 self.assertFalse(res1["cached"])
                 self.assertEqual(post_mock.call_count, 1)
 
-                # Cache hit does not call API again and bypasses cooldown
-                res_cached = analyst.analyze(sample_pipeline, industry="半導體", use_cache=True)
+                # Volatile news/valuation timestamp changes still hit 12h cache
+                volatile_pipeline = {
+                    "stage1": {"industry_filter": "半導體", "candidates": [], "promoted": [{"code": "2308"}]},
+                    "stage2": {"targets": [{"code": "2308", "name": "台達電", "quality_metrics": {}, "news": [{"title": "new"}], "supply_chain": {}}]},
+                }
+                res_cached = analyst.analyze(volatile_pipeline, industry="半導體", use_cache=True)
                 self.assertTrue(res_cached["ok"])
                 self.assertTrue(res_cached["cached"])
                 self.assertEqual(post_mock.call_count, 1)
 
-                # Forced uncached call inside cooldown window is blocked
+                # Forced uncached call inside cooldown returns fallback cache cleanly without calling API
                 res_cd = analyst.analyze(sample_pipeline, industry="半導體", use_cache=False)
-                self.assertFalse(res_cd["ok"])
-                self.assertIn("冷卻", res_cd["error"])
+                self.assertTrue(res_cd["ok"])
+                self.assertTrue(res_cd["cached"])
+                self.assertIn("冷卻保護中", res_cd.get("fallback_note", ""))
                 self.assertEqual(post_mock.call_count, 1)
+
+                # When no cache exists for another industry during cooldown, blocks cleanly
+                res_cd_other = analyst.analyze(sample_pipeline, industry="重電", use_cache=False)
+                self.assertFalse(res_cd_other["ok"])
+                self.assertIn("冷卻", res_cd_other["error"])
 
                 # Simulate cooldown elapsed & reach daily limit (count=2)
                 st = analyst._load_state()
@@ -311,7 +321,7 @@ class TestTwLLMAnalystProtection(unittest.TestCase):
                 st = analyst._load_state()
                 st["last_call_ts"] = 1.0
                 analyst._save_state(st)
-                res_limit = analyst.analyze(sample_pipeline, industry="半導體", use_cache=False)
+                res_limit = analyst.analyze(sample_pipeline, industry="重電", use_cache=False)
                 self.assertFalse(res_limit["ok"])
                 self.assertIn("上限", res_limit["error"])
                 self.assertEqual(post_mock.call_count, 2)

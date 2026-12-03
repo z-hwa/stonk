@@ -146,17 +146,46 @@ class TwLLMAnalyst:
         industry: Optional[str], compact_data: Dict[str, Any], discord_format: bool = False
     ) -> str:
         promoted = compact_data.get("stage1", {}).get("promoted_codes", [])
+        latest_periods = {
+            t.get("code"): (t.get("quality_summary") or {}).get("latest_period")
+            for t in (compact_data.get("stage2") or {}).get("targets", [])
+        }
         payload_sig = json.dumps(
             {
                 "industry": industry or "",
                 "promoted": promoted,
-                "s2": compact_data.get("stage2"),
+                "latest_periods": latest_periods,
                 "discord_format": discord_format,
             },
             sort_keys=True,
             ensure_ascii=False,
         )
         return hashlib.sha256(payload_sig.encode("utf-8")).hexdigest()[:24]
+
+    @staticmethod
+    def _find_usable_cache(
+        state: Dict[str, Any],
+        cache_key: str,
+        industry: Optional[str],
+        discord_format: bool,
+        now_ts: float,
+        cache_hours: float,
+    ) -> Optional[Dict[str, Any]]:
+        cache_map = state.get("cache") or {}
+        candidates = []
+        if cache_key in cache_map:
+            candidates.append(cache_map[cache_key])
+        # Fallback: match same (industry, discord_format) even if promoted set slightly shifted
+        ind_norm = industry or ""
+        for entry in sorted(cache_map.values(), key=lambda e: e.get("ts", 0), reverse=True):
+            if entry.get("industry", "") == ind_norm and bool(entry.get("discord_format", False)) == bool(discord_format):
+                candidates.append(entry)
+                break
+        for entry in candidates:
+            age_hours = (now_ts - float(entry.get("ts", 0))) / 3600.0
+            if (cache_hours <= 0 or age_hours < cache_hours) and entry.get("text"):
+                return entry
+        return None
 
     def analyze(
         self,
@@ -218,25 +247,53 @@ class TwLLMAnalyst:
                     return {
                         "ok": True,
                         "text": entry["text"],
+                        "model": entry.get("model", self.model),
                         "cached": True,
                         "error": None,
                         "usage": {"daily_count": state["count"], "daily_limit": self.daily_limit},
                     }
 
-            # 2. Daily quota protection
+            # 2. Daily quota protection (still serve usable cache if available)
             if state["count"] >= self.daily_limit:
+                msg = f"已達今日 LLM 呼叫上限 ({state['count']}/{self.daily_limit})，請明日再試或調整 GEMINI_DAILY_LIMIT。"
+                fallback = self._find_usable_cache(
+                    state, cache_key, industry, discord_format, now_ts, self.cache_hours
+                )
+                if fallback:
+                    return {
+                        "ok": True,
+                        "text": fallback["text"],
+                        "model": fallback.get("model", self.model),
+                        "cached": True,
+                        "fallback_note": "已達今日額度上限，顯示最近快取報告",
+                        "error": None,
+                        "usage": {"daily_count": state["count"], "daily_limit": self.daily_limit},
+                    }
                 return {
                     "ok": False,
                     "text": "",
                     "cached": False,
-                    "error": f"已達今日 LLM 呼叫上限 ({state['count']}/{self.daily_limit})，請明日再試或調整 GEMINI_DAILY_LIMIT。",
+                    "error": msg,
                     "usage": {"daily_count": state["count"], "daily_limit": self.daily_limit},
                 }
 
-            # 3. Cooldown protection (success cooldown & brief error cooldown)
+            # 3. Cooldown protection (still serve usable cache if available)
             elapsed = now_ts - float(state.get("last_call_ts", 0.0))
             if state["last_call_ts"] > 0 and elapsed < self.min_interval_sec:
                 wait_sec = int(self.min_interval_sec - elapsed)
+                fallback = self._find_usable_cache(
+                    state, cache_key, industry, discord_format, now_ts, self.cache_hours
+                )
+                if fallback:
+                    return {
+                        "ok": True,
+                        "text": fallback["text"],
+                        "model": fallback.get("model", self.model),
+                        "cached": True,
+                        "fallback_note": f"冷卻保護中（剩 {wait_sec}s），顯示最近快取報告",
+                        "error": None,
+                        "usage": {"daily_count": state["count"], "daily_limit": self.daily_limit},
+                    }
                 return {
                     "ok": False,
                     "text": "",
@@ -319,7 +376,13 @@ class TwLLMAnalyst:
             state["count"] += 1
             state["last_call_ts"] = time.time()
             cache_map = state["cache"]
-            cache_map[cache_key] = {"ts": state["last_call_ts"], "text": text}
+            cache_map[cache_key] = {
+                "ts": state["last_call_ts"],
+                "text": text,
+                "model": used_model,
+                "industry": industry or "",
+                "discord_format": discord_format,
+            }
             if len(cache_map) > 10:
                 oldest_keys = sorted(cache_map.keys(), key=lambda k: cache_map[k].get("ts", 0))[:-10]
                 for k in oldest_keys:
