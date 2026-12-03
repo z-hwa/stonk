@@ -13,6 +13,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from datetime import date
 from typing import Iterable, List, Optional, Set
 
@@ -124,10 +125,112 @@ def _is_table_separator(line: str) -> bool:
     return all(re.fullmatch(r":?-{2,}:?", c) is not None for c in cells)
 
 
+def _display_width(text: str) -> int:
+    """Return monospace display column width (CJK wide/fullwidth = 2)."""
+    w = 0
+    for ch in text:
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return w
+
+
+def _pad_display(text: str, width: int, align_right: bool = False) -> str:
+    cur = _display_width(text)
+    pad = max(0, width - cur)
+    return (" " * pad + text) if align_right else (text + " " * pad)
+
+
+def _truncate_display(text: str, max_width: int) -> str:
+    if _display_width(text) <= max_width:
+        return text
+    out = []
+    w = 0
+    for ch in text:
+        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if w + cw > max_width - 1:
+            break
+        out.append(ch)
+        w += cw
+    return "".join(out) + "…"
+
+
+def format_aligned_table(
+    headers: List[str],
+    rows: List[List[str]],
+    right_align_cols: Optional[Set[int]] = None,
+    max_col_width: int = 24,
+) -> str:
+    """Format rows into a CJK-width-aligned monospace table inside a ```text block."""
+    right_cols = right_align_cols or set()
+    clean_headers = [_truncate_display(h.strip("* "), max_col_width) for h in headers]
+    clean_rows = [
+        [_truncate_display(c.replace("**", "").strip(), max_col_width) for c in row]
+        for row in rows
+    ]
+
+    num_cols = len(clean_headers)
+    widths = [_display_width(h) for h in clean_headers]
+    for row in clean_rows:
+        for idx in range(min(num_cols, len(row))):
+            widths[idx] = max(widths[idx], _display_width(row[idx]))
+
+    def _fmt_row(cells: List[str]) -> str:
+        parts = []
+        for idx in range(num_cols):
+            val = cells[idx] if idx < len(cells) else ""
+            parts.append(_pad_display(val, widths[idx], align_right=(idx in right_cols)))
+        return "  ".join(parts).rstrip()
+
+    sep = "  ".join("-" * w for w in widths)
+    body = [_fmt_row(clean_headers), sep] + [_fmt_row(r) for r in clean_rows]
+    return "```text\n" + "\n".join(body) + "\n```"
+
+
+def format_stage1_discord_embed_text(stage1: dict) -> str:
+    """Build a crisp CJK-aligned monospace table + elimination summary for Discord Embed."""
+    headers = ["代號", "名稱", "現價", "PE/5Y", "殖利", "52W%", "流動%", "結果"]
+    rows: List[List[str]] = []
+    elim_notes: List[str] = []
+
+    def _f(v, digits=1, suffix=""):
+        return "N/A" if v is None else f"{v:.{digits}f}{suffix}"
+
+    for c in stage1.get("candidates", []):
+        pe_s = f"{_f(c.get('pe'))}/{_f(c.get('pe_5y_avg'))}"
+        cr_s = "金融" if c.get("is_financial") else _f(c.get("current_ratio"), 0, "%")
+        dec = c.get("stage1_decision", c.get("status", ""))
+        badge = "PASS" if "晉級" in dec else "觀察" if "備選" in dec else "淘汰"
+        rows.append(
+            [
+                str(c.get("code", "")),
+                str(c.get("name", ""))[:5],
+                _f(c.get("price"), 1),
+                pe_s,
+                _f(c.get("dividend_yield"), 1, "%"),
+                _f(c.get("percentile_52w"), 0, "%"),
+                cr_s,
+                badge,
+            ]
+        )
+        if badge == "淘汰" and c.get("elimination_reasons"):
+            elim_notes.append(f"• `{c['code']} {c['name']}`：{'；'.join(c['elimination_reasons'])}")
+
+    table_block = format_aligned_table(
+        headers, rows, right_align_cols={2, 3, 4, 5, 6}, max_col_width=14
+    )
+    parts = [table_block]
+    promoted = stage1.get("promoted", [])
+    if promoted:
+        p_str = "、".join(f"**{c['code']} {c['name']}** (`{c['score']}`分)" for c in promoted)
+        parts.append(f"🏆 **晉級首選標的**：{p_str}")
+    if elim_notes:
+        parts.append("**淘汰原因摘要**\n" + "\n".join(elim_notes[:7]))
+    return "\n".join(parts)
+
+
 def format_markdown_for_discord(text: str) -> str:
     """
-    Convert standard GFM Markdown (pipe tables, H4+, horizontal rules) into
-    Discord-friendly Markdown (headings up to ###, bold, inline code, bullet cards).
+    Convert GFM Markdown (pipe tables -> CJK-aligned ```text``` code blocks,
+    H4+ -> bold, horizontal rules -> blank lines) for clean Discord rendering.
     """
     lines = text.splitlines()
     out: List[str] = []
@@ -149,7 +252,7 @@ def format_markdown_for_discord(text: str) -> str:
             i += 1
             continue
 
-        # Convert GFM pipe table block into readable Discord bullet cards
+        # Convert GFM pipe table block into a CJK-aligned ```text``` table
         if (
             "|" in line
             and i + 1 < len(lines)
@@ -157,28 +260,28 @@ def format_markdown_for_discord(text: str) -> str:
             and _is_table_separator(lines[i + 1])
         ):
             headers = _parse_pipe_row(line)
-            i += 2  # skip header + separator
+            sep_cells = _parse_pipe_row(lines[i + 1])
+            right_cols = {
+                idx for idx, s in enumerate(sep_cells) if s.endswith(":") and not s.startswith(":")
+            }
+            table_rows: List[List[str]] = []
+            i += 2
             while i < len(lines) and "|" in lines[i] and lines[i].strip():
                 row_cells = _parse_pipe_row(lines[i])
-                if not row_cells:
-                    i += 1
-                    continue
-                title = row_cells[0] if row_cells else ""
-                if title and not title.startswith("**"):
-                    title = f"**{title}**"
-                details = []
-                for idx in range(1, min(len(headers), len(row_cells))):
-                    hdr = headers[idx].strip("* ")
-                    val = row_cells[idx]
-                    if not val or val == "-":
-                        continue
-                    details.append(f"{hdr}: {val}")
-                out.append(f"• {title} — " + " | ".join(details) if details else f"• {title}")
+                if row_cells:
+                    table_rows.append(row_cells)
                 i += 1
-            out.append("")
+            if table_rows:
+                out.append(
+                    format_aligned_table(
+                        headers,
+                        table_rows,
+                        right_align_cols=right_cols,
+                        max_col_width=22,
+                    )
+                )
             continue
 
-        # Discord only renders H1..H3; convert H4..H6 to bold lines
         h_match = re.match(r"^#{4,6}\s+(.+)$", stripped)
         if h_match:
             title = h_match.group(1).strip("* ")
@@ -186,7 +289,6 @@ def format_markdown_for_discord(text: str) -> str:
             i += 1
             continue
 
-        # Standalone horizontal rules break Discord rendering or create Setext headings
         if re.fullmatch(r"[-*_]{3,}", stripped):
             if out and out[-1] != "":
                 out.append("")
@@ -196,9 +298,7 @@ def format_markdown_for_discord(text: str) -> str:
         out.append(line)
         i += 1
 
-    # Collapse excessive blank lines
-    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
-    return cleaned
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
 def _chunk_discord_text(text: str, limit: int = 1900) -> List[str]:
@@ -412,46 +512,56 @@ def create_bot():
                 save_snapshot=True,
             )
 
+            stage1_title = f"📊 一階量化篩選總表（{res['stage1'].get('industry_filter', '自動配置')}）"
+            stage1_desc = format_stage1_discord_embed_text(res["stage1"])
+
             analyst = TwLLMAnalyst()
+            llm_info = {"ok": False, "text": "", "note": ""}
             if use_llm and analyst.api_key:
                 llm_res = analyst.analyze(res, industry=industry, discord_format=True)
                 if llm_res.get("ok"):
                     usage = llm_res.get("usage", {})
                     badge = "📦 快取" if llm_res.get("cached") else f"🤖 {llm_res.get('model', analyst.model)}"
-                    header = (
-                        f"**台股三個月週期 LLM 分析報告** ({badge} | "
-                        f"今日額度 `{usage.get('daily_count', '?')}/{usage.get('daily_limit', '?')}`)\n"
-                    )
-                    return header + format_markdown_for_discord(llm_res["text"])
-                llm_note = f"\n\n⚠️ **LLM 未執行**：{llm_res.get('error')}"
+                    llm_info = {
+                        "ok": True,
+                        "text": format_markdown_for_discord(llm_res["text"]),
+                        "footer": f"{badge} | 今日額度 {usage.get('daily_count', '?')}/{usage.get('daily_limit', '?')}",
+                    }
+                else:
+                    llm_info["note"] = f"⚠️ **LLM 未執行**：{llm_res.get('error')}"
             elif use_llm:
-                llm_note = "\n\nℹ️ 尚未設定 `GEMINI_API_KEY`，目前僅顯示量化篩選結果。"
-            else:
-                llm_note = ""
+                llm_info["note"] = "ℹ️ 尚未設定 `GEMINI_API_KEY`，目前僅顯示量化篩選結果。"
 
-            promoted = res["stage1"].get("promoted", [])
-            lines = [f"**台股一階篩選結果（{res['stage1'].get('industry_filter')}）**"]
-            if promoted:
-                lines.append("🏆 **晉級首選標的**：")
-                for c in promoted:
-                    lines.append(
-                        f"• `{c['code']} {c['name']}` | 現價 `{c['price']}` | PE `{c['pe']}` (5Y均 `{c['pe_5y_avg']}`) | "
-                        f"52W `{c['percentile_52w']}%` | 流動比 `{c['current_ratio']}%` | 評分 `{c['score']}`"
-                    )
-            else:
-                lines.append("⚠️ 目前無同時通過全部門檻的晉級標的（可帶 `sync:True` 更新財報與股價）。")
+            return stage1_title, stage1_desc, llm_info
 
-            eliminated = res["stage1"].get("eliminated", [])
-            if eliminated:
-                lines.append("\n**淘汰清單**：")
-                for c in eliminated[:7]:
-                    reasons = "；".join(c.get("elimination_reasons") or [])
-                    lines.append(f"• `{c['code']} {c['name']}` — {reasons}")
-            return "\n".join(lines) + llm_note
+        stage1_title, stage1_desc, llm_info = await asyncio.to_thread(_run)
 
-        msg = await asyncio.to_thread(_run)
-        for chunk in _chunk_discord_text(msg)[:8]:
-            await interaction.followup.send(chunk)
+        embed_chunks = _chunk_discord_text(stage1_desc, limit=3800)
+        for idx, chunk in enumerate(embed_chunks):
+            emb = discord.Embed(
+                title=stage1_title if idx == 0 else f"{stage1_title} (續 {idx + 1})",
+                description=chunk,
+                color=0x3498DB,
+            )
+            if not llm_info["ok"] and llm_info["note"] and idx == len(embed_chunks) - 1:
+                emb.set_footer(text=llm_info["note"].replace("**", ""))
+            await interaction.followup.send(embed=emb)
+
+        if llm_info["ok"]:
+            llm_chunks = _chunk_discord_text(llm_info["text"], limit=3800)
+            for idx, chunk in enumerate(llm_chunks[:5]):
+                emb = discord.Embed(
+                    title=(
+                        "🔍 二階深度體檢與最終決策排序"
+                        if idx == 0
+                        else f"🔍 二階深度體檢 (續 {idx + 1}/{len(llm_chunks)})"
+                    ),
+                    description=chunk,
+                    color=0x2ECC71,
+                )
+                if idx == len(llm_chunks) - 1:
+                    emb.set_footer(text=llm_info["footer"])
+                await interaction.followup.send(embed=emb)
 
     @tree.command(name="scan_now", description="立即執行一次獲利回收掃描（結果會發送到通知頻道）")
     @app_commands.describe(market="掃描市場：tw / us / all（預設 tw）")

@@ -13,6 +13,7 @@ from discord_bot import (
     format_markdown_for_discord,
     format_positions_text,
     format_quotes_text,
+    format_stage1_discord_embed_text,
     format_watchlist_text,
     is_user_authorized,
     normalize_symbol,
@@ -82,8 +83,46 @@ class TestDiscordBotHelpers(unittest.TestCase):
         self.assertNotIn("####", converted)
         self.assertNotIn("\n---\n", converted)
         self.assertIn("**小標題**", converted)
-        self.assertIn("• **2308 台達電** — 參考股價: 1235.0 | 判定結果: **【晉級】**", converted)
-        self.assertIn("• **3034 聯詠**", converted)
+        self.assertIn("```text", converted)
+        self.assertIn("2308 台達電", converted)
+        self.assertIn("3034 聯詠", converted)
+
+        s1_text = format_stage1_discord_embed_text(
+            {
+                "candidates": [
+                    {
+                        "code": "2308",
+                        "name": "台達電",
+                        "price": 1235.0,
+                        "pe": 33.78,
+                        "pe_5y_avg": 23.58,
+                        "dividend_yield": 1.03,
+                        "percentile_52w": 21.56,
+                        "current_ratio": 170.98,
+                        "stage1_decision": "晉級首選標的",
+                        "score": 50.0,
+                        "elimination_reasons": [],
+                    },
+                    {
+                        "code": "3596",
+                        "name": "智易",
+                        "price": 138.5,
+                        "pe": 10.54,
+                        "pe_5y_avg": 12.35,
+                        "dividend_yield": 6.55,
+                        "percentile_52w": 14.72,
+                        "current_ratio": 122.77,
+                        "stage1_decision": "淘汰",
+                        "score": 40.0,
+                        "elimination_reasons": ["流動比率 122.8% ≤ 150%"],
+                    },
+                ],
+                "promoted": [{"code": "2308", "name": "台達電", "score": 50.0}],
+            }
+        )
+        self.assertIn("```text", s1_text)
+        self.assertIn("PASS", s1_text)
+        self.assertIn("淘汰", s1_text)
 
         fenced = "```text\n" + ("line1234567890\n" * 20) + "```"
         chunks = _chunk_discord_text(fenced, limit=120)
