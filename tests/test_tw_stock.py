@@ -227,17 +227,26 @@ class TestTwDatabaseAndPipeline(unittest.TestCase):
                         "營業收入-去年同月增減(%)": "25.0", "累計營業收入-前期比較增減(%)": "29.0",
                     }]
                 if "mis.twse.com.tw" in url:
-                    return {"msgArray": [{"c": "2330", "n": "台積電", "z": "855.0", "y": "850.0", "v": "12345"}]}
+                    return {
+                        "msgArray": [
+                            {"c": "2330", "n": "台積電", "z": "855.0", "y": "850.0", "v": "12345"},
+                            {
+                                "c": "2308", "n": "台達電", "z": "-", "y": "1125.0",
+                                "a": "-", "b": "0.0000_1235.0000_1230.0000_", "v": "19324",
+                            },
+                        ]
+                    }
                 return []
 
             with patch("tw_stock.fetcher._http_get_json", side_effect=fake_get_json):
                 n_val = fetcher.sync_daily_valuations(["2330"])
                 n_rev = fetcher.sync_monthly_revenues(["2330"])
-                quotes = fetcher.fetch_realtime_quotes(["2330"])
+                quotes = fetcher.fetch_realtime_quotes(["2330", "2308"])
 
             self.assertEqual(n_val, 1)
             self.assertEqual(n_rev, 1)
             self.assertEqual(quotes["2330"]["price"], 855.0)
+            self.assertEqual(quotes["2308"]["price"], 1235.0)
             self.assertEqual(db.get_latest_valuation("2330")["pe"], 16.2)
             self.assertEqual(db.get_monthly_revenues("2330")[0]["ym"], "2026-11")
 

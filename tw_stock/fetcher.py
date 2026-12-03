@@ -369,7 +369,30 @@ class TwDataFetcher:
                 continue
             last_trade = _parse_float(item.get("z"))
             prev_close = _parse_float(item.get("y"))
-            price = last_trade if last_trade is not None else prev_close
+
+            # When z == '-' (between ticks or limit-up/limit-down lock), derive from best bid/ask
+            bid_prices = [
+                v for v in (_parse_float(x) for x in str(item.get("b") or "").split("_"))
+                if v is not None and v > 0
+            ]
+            ask_prices = [
+                v for v in (_parse_float(x) for x in str(item.get("a") or "").split("_"))
+                if v is not None and v > 0
+            ]
+            best_bid = bid_prices[0] if bid_prices else None
+            best_ask = ask_prices[0] if ask_prices else None
+
+            if last_trade is not None and last_trade > 0:
+                price = last_trade
+            elif best_bid is not None and best_ask is not None:
+                price = round((best_bid + best_ask) / 2.0, 2)
+            elif best_bid is not None:
+                price = best_bid
+            elif best_ask is not None:
+                price = best_ask
+            else:
+                price = prev_close
+
             if price is None:
                 continue
             results[code] = {
