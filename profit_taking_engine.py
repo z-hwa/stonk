@@ -80,9 +80,11 @@ class ProfitTakingEngine(BaseEngine):
     _calc_bollinger = staticmethod(calc_bollinger)
 
     @staticmethod
-    def _slice_since_entry(series: pd.Series, entry_date: Optional[str]) -> pd.Series:
+    def _slice_since_entry(
+        series: pd.Series, entry_date: Optional[str], fallback: bool = True
+    ) -> pd.Series:
         if not entry_date:
-            return series.tail(20)
+            return series.tail(20) if fallback else series.iloc[0:0]
         try:
             entry_ts = pd.Timestamp(entry_date).normalize()
             idx = series.index
@@ -91,9 +93,32 @@ class ProfitTakingEngine(BaseEngine):
             else:
                 idx_naive = idx.normalize()
             sliced = series[idx_naive >= entry_ts]
-            return sliced if not sliced.empty else series.tail(20)
-        except Exception:
+            if not sliced.empty or not fallback:
+                return sliced
             return series.tail(20)
+        except Exception:
+            return series.tail(20) if fallback else series.iloc[0:0]
+
+    def _had_ma_support(
+        self,
+        close: pd.Series,
+        ma: pd.Series,
+        entry_price: float,
+        entry_date: Optional[str] = None,
+    ) -> bool:
+        """進場價或持有期間曾站上均線才算有效跌破，避免低位階抄底誤觸。"""
+        last_ma = ma.iloc[-1]
+        if not pd.isna(last_ma) and entry_price >= float(last_ma):
+            return True
+        if entry_date:
+            since_close = self._slice_since_entry(close, entry_date, fallback=False)
+            if since_close.empty:
+                return False
+            since_ma = ma.reindex(since_close.index)
+            valid = (~since_ma.isna()) & (since_close >= since_ma)
+            return bool(valid.any())
+        valid = (~ma.tail(20).isna()) & (close.tail(20) >= ma.tail(20))
+        return bool(valid.any())
 
     def _effective_atr_mult(self, unrealized_pct: float) -> float:
         """Tighten trailing stop for big winners, keep slightly wider room early on."""
@@ -192,9 +217,12 @@ class ProfitTakingEngine(BaseEngine):
 
         return signals
 
-    def evaluate_tw_defense(self, ohlcv, entry_price: float):
+    def evaluate_tw_defense(
+        self, ohlcv, entry_price: float, entry_date: Optional[str] = None
+    ):
         """
         台股持倉防守線評估（補上無 LongTermEngine 監控的跌破風險提醒）。
+        低位階抄底且尚在均線下方者，僅在觸及停損線時提醒；由均線上方跌破才計入均線破位。
         回傳 [(signal_name, weight, detail)]
         """
         close = ohlcv["close"]
@@ -210,12 +238,22 @@ class ProfitTakingEngine(BaseEngine):
             )
 
         ma50 = close.rolling(50).mean()
-        if len(close) >= 2 and not pd.isna(ma50.iloc[-1]) and not pd.isna(ma50.iloc[-2]):
-            if price < float(ma50.iloc[-1]) and float(close.iloc[-2]) < float(ma50.iloc[-2]):
-                signals.append(("連2日跌破MA50", 2, f"MA50={float(ma50.iloc[-1]):.2f}"))
+        if (
+            len(close) >= 2
+            and not pd.isna(ma50.iloc[-1])
+            and not pd.isna(ma50.iloc[-2])
+            and price < float(ma50.iloc[-1])
+            and float(close.iloc[-2]) < float(ma50.iloc[-2])
+            and self._had_ma_support(close, ma50, entry_price, entry_date)
+        ):
+            signals.append(("連2日跌破MA50", 2, f"MA50={float(ma50.iloc[-1]):.2f}"))
 
         ma250 = close.rolling(250).mean()
-        if not pd.isna(ma250.iloc[-1]) and price < float(ma250.iloc[-1]):
+        if (
+            not pd.isna(ma250.iloc[-1])
+            and price < float(ma250.iloc[-1])
+            and self._had_ma_support(close, ma250, entry_price, entry_date)
+        ):
             signals.append(("跌破年線", 2, f"MA250={float(ma250.iloc[-1]):.2f}"))
 
         return signals
@@ -461,7 +499,9 @@ class ProfitTakingEngine(BaseEngine):
 
                 # 台股防守線檢查（停損 / 均線破位）
                 if tw_sym:
-                    def_sigs = self.evaluate_tw_defense(ohlcv, entry_price)
+                    def_sigs = self.evaluate_tw_defense(
+                        ohlcv, entry_price, entry_date=entry_date
+                    )
                     def_score = sum(w for _, w, _ in def_sigs)
                     if def_score >= 3:
                         defense_alerts.append(

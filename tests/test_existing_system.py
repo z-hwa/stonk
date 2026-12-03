@@ -197,6 +197,30 @@ class TestEnginesWithMarketDeps(unittest.TestCase):
         def_sigs = engine.evaluate_tw_defense(ohlcv, entry_price=200.0)
         self.assertIn("觸及停損線", [n for n, _, _ in def_sigs])
 
+        # Bottom-fishing below MA50 & MA250 should NOT trigger MA breakdown alerts unless hitting stop-loss
+        df_down = self._make_ohlcv(start_price=200.0, step=-0.25)
+        ohlcv_down = engine._extract_ohlcv(df_down)
+        last_close = float(ohlcv_down["close"].iloc[-1])
+        entry_dt = str(ohlcv_down["close"].index[-3].date())
+        self.assertEqual(
+            engine.evaluate_tw_defense(ohlcv_down, entry_price=last_close * 0.96, entry_date=entry_dt),
+            [],
+        )
+        # Hard stop-loss still fires even on bottom-fishing positions
+        sl_sigs = engine.evaluate_tw_defense(ohlcv_down, entry_price=last_close * 1.15, entry_date=entry_dt)
+        self.assertIn("觸及停損線", [n for n, _, _ in sl_sigs])
+        # Crossing down from above MA50 & MA250 DOES trigger MA breakdown alerts
+        df_break = self._make_ohlcv(start_price=100.0, step=0.2)
+        df_break.iloc[-2:, df_break.columns.get_loc("Close")] = 90.0
+        break_sigs = engine.evaluate_tw_defense(
+            engine._extract_ohlcv(df_break),
+            entry_price=150.0,
+            entry_date=str(df_break.index[-10].date()),
+        )
+        break_names = [n for n, _, _ in break_sigs]
+        self.assertIn("連2日跌破MA50", break_names)
+        self.assertIn("跌破年線", break_names)
+
     def test_long_term_growth_metrics(self):
         from long_term_engine import LongTermEngine
 
