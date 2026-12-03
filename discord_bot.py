@@ -23,6 +23,7 @@ from data_manager import update_local_cache
 from positions_store import get_store, get_watchlist_store
 from profit_taking_engine import ProfitTakingEngine, is_tw_symbol
 from tw_stock.fetcher import TwDataFetcher
+from tw_stock.llm_analyst import TwLLMAnalyst
 from tw_stock.screener import TwThreeMonthScreener, format_stage1_markdown
 
 load_dotenv()
@@ -105,6 +106,22 @@ def _truncate_discord(text: str, limit: int = 1900) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 20] + "\n...（內容過長已截斷）"
+
+
+def _chunk_discord_text(text: str, limit: int = 1900) -> List[str]:
+    if len(text) <= limit:
+        return [text]
+    chunks: List[str] = []
+    remaining = text
+    while len(remaining) > limit:
+        split_at = remaining.rfind("\n", 0, limit)
+        if split_at <= 0:
+            split_at = limit
+        chunks.append(remaining[:split_at])
+        remaining = remaining[split_at:].lstrip("\n")
+    if remaining:
+        chunks.append(remaining)
+    return chunks
 
 
 def create_bot():
@@ -260,15 +277,17 @@ def create_bot():
         quotes = await asyncio.to_thread(lambda: TwDataFetcher().fetch_realtime_quotes(code_list))
         await interaction.followup.send(_truncate_discord(format_quotes_text(quotes, code_list)))
 
-    @tree.command(name="tw_screen", description="執行台股三個月週期一階量化篩選")
+    @tree.command(name="tw_screen", description="執行台股三個月週期篩選（有設定 GEMINI_API_KEY 時自動帶入標準 Prompt 分析）")
     @app_commands.describe(
         industry="聚焦產業關鍵字（選填，如 半導體、重電、AI伺服器）",
         sync="是否同步最新資料（預設 False 以快速查詢本地 DB）",
+        use_llm="是否使用 Gemini LLM 依標準 Prompt 產出深度報告（預設 True）",
     )
     async def tw_screen(
         interaction: discord.Interaction,
         industry: Optional[str] = None,
         sync: bool = False,
+        use_llm: bool = True,
     ):
         if not await _require_auth(interaction):
             return
@@ -282,9 +301,27 @@ def create_bot():
                 industry=industry,
                 candidate_pool_size=10,
                 promote_top_k=3,
-                fetch_news=False,
+                fetch_news=use_llm,
                 save_snapshot=True,
             )
+
+            analyst = TwLLMAnalyst()
+            if use_llm and analyst.api_key:
+                llm_res = analyst.analyze(res, industry=industry)
+                if llm_res.get("ok"):
+                    usage = llm_res.get("usage", {})
+                    badge = "📦 快取" if llm_res.get("cached") else "🤖 即時分析"
+                    header = (
+                        f"**台股三個月週期 LLM 分析報告** ({badge} | "
+                        f"今日額度 `{usage.get('daily_count', '?')}/{usage.get('daily_limit', '?')}`)\n"
+                    )
+                    return header + llm_res["text"]
+                llm_note = f"\n\n⚠️ **LLM 未執行**：{llm_res.get('error')}"
+            elif use_llm:
+                llm_note = "\n\nℹ️ 尚未設定 `GEMINI_API_KEY`，目前僅顯示量化篩選結果。"
+            else:
+                llm_note = ""
+
             promoted = res["stage1"].get("promoted", [])
             lines = [f"**台股一階篩選結果（{res['stage1'].get('industry_filter')}）**"]
             if promoted:
@@ -303,12 +340,13 @@ def create_bot():
                 for c in eliminated[:7]:
                     reasons = "；".join(c.get("elimination_reasons") or [])
                     lines.append(f"• `{c['code']} {c['name']}` — {reasons}")
-            return "\n".join(lines)
+            return "\n".join(lines) + llm_note
 
         msg = await asyncio.to_thread(_run)
-        await interaction.followup.send(_truncate_discord(msg))
+        for chunk in _chunk_discord_text(msg)[:5]:
+            await interaction.followup.send(chunk)
 
-    @tree.command(name="scan_now", description="立即執行一次獲利回收掃描（結果會發送到 Webhook 頻道）")
+    @tree.command(name="scan_now", description="立即執行一次獲利回收掃描（結果會發送到通知頻道）")
     @app_commands.describe(market="掃描市場：tw / us / all（預設 tw）")
     async def scan_now(interaction: discord.Interaction, market: str = "tw"):
         if not await _require_auth(interaction):

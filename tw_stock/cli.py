@@ -8,6 +8,7 @@ from typing import List, Optional
 
 from tw_stock.db import TwStockDB
 from tw_stock.fetcher import TwDataFetcher
+from tw_stock.llm_analyst import run_tw_llm_analysis
 from tw_stock.screener import TwThreeMonthScreener, format_stage1_markdown
 from tw_stock.supply_chain import seed_curated_universe
 
@@ -135,6 +136,25 @@ def cmd_prompt(args) -> int:
     return 0
 
 
+def cmd_analyze(args) -> int:
+    res = run_tw_llm_analysis(
+        industry=args.industry,
+        sync=args.sync,
+        limit=args.limit,
+        top_k=args.top_k,
+        use_cache=not args.no_cache,
+    )
+    llm = res["llm"]
+    if llm.get("ok"):
+        tag = "（快取）" if llm.get("cached") else ""
+        print(f"=== LLM 分析報告 {tag} ===")
+        print(llm["text"])
+        return 0
+    print(format_stage1_markdown(res["pipeline"]["stage1"]))
+    print(f"\n⚠️ LLM 分析未執行: {llm.get('error')}")
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Taiwan Stock 3-Month Analyst & Data CLI")
     parser.add_argument("--db", default=None, help="Path to SQLite DB (default: dataset/tw_stocks.db)")
@@ -180,6 +200,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_prompt.add_argument("--with-data", action="store_true", help="Append Stage 1/2 JSON data from local DB")
     p_prompt.add_argument("--no-news", action="store_true", help="Skip news when --with-data is set")
     p_prompt.set_defaults(func=cmd_prompt)
+
+    p_analyze = sub.add_parser("analyze", help="Run Stage 1+2 screening and Gemini LLM standard-prompt analysis")
+    p_analyze.add_argument("--industry", default=None, help="Industry focus")
+    p_analyze.add_argument("--limit", type=int, default=10, help="Candidate pool size (default: 10)")
+    p_analyze.add_argument("--top-k", type=int, default=3, help="Max promoted targets (default: 3)")
+    p_analyze.add_argument("--sync", action="store_true", help="Sync fresh data before analyzing")
+    p_analyze.add_argument("--no-cache", action="store_true", help="Bypass 12h LLM response cache (still respects quota/cooldown)")
+    p_analyze.set_defaults(func=cmd_analyze)
 
     return parser
 

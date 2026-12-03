@@ -86,6 +86,20 @@ DISCORD_NOTIFY_CHANNEL_ID=定時通知頻道ID
 
 支援指令：`/whoami`（查自己的 User ID）、`/pos_list`、`/pos_add`、`/pos_remove`、`/wl_list`、`/wl_add`、`/wl_remove`、`/tw_quote`、`/tw_screen`、`/scan_now`。
 
+```env
+GEMINI_API_KEY=你的Gemini_API_Key
+GEMINI_MODEL=gemini-2.5-flash
+GEMINI_DAILY_LIMIT=5          # 每日上限 (防爆額度)
+GEMINI_MIN_INTERVAL_SEC=300   # 兩次呼叫最短冷卻秒數
+GEMINI_CACHE_HOURS=12         # 同批資料快取時數 (省流量)
+```
+
+執行分析（依標準 [`prompts/tw_3m_analyst_prompt.md`](file:///root/Document/stonk/prompts/tw_3m_analyst_prompt.md) 產出報告）：
+```bash
+python -m tw_stock.cli analyze --industry 半導體 --sync
+```
+（Discord `/tw_screen` 在設定好 `GEMINI_API_KEY` 後也會自動套用標準 Prompt 生成報告。）
+
 ---
 
 ## 測試

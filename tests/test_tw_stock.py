@@ -5,7 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -14,6 +14,7 @@ if ROOT not in sys.path:
 from tw_stock.cli import main as tw_cli_main
 from tw_stock.db import TwStockDB
 from tw_stock.fetcher import TwDataFetcher, _normalize_industry, _roc_date_to_iso, _roc_ym_to_iso
+from tw_stock.llm_analyst import TwLLMAnalyst, load_standard_prompt
 from tw_stock.metrics import (
     calc_52w_percentile,
     calc_current_ratio_pct,
@@ -249,6 +250,71 @@ class TestTwDatabaseAndPipeline(unittest.TestCase):
             self.assertEqual(quotes["2308"]["price"], 1235.0)
             self.assertEqual(db.get_latest_valuation("2330")["pe"], 16.2)
             self.assertEqual(db.get_monthly_revenues("2330")[0]["ym"], "2026-11")
+
+
+class TestTwLLMAnalystProtection(unittest.TestCase):
+    def test_standard_prompt_and_rate_limit_protections(self):
+        prompt = load_standard_prompt(industry="半導體")
+        self.assertIn("一階篩選", prompt)
+        self.assertIn("二階篩選", prompt)
+        self.assertIn("半導體", prompt)
+
+        sample_pipeline = {
+            "stage1": {"industry_filter": "半導體", "candidates": [], "promoted": [{"code": "2308"}]},
+            "stage2": {"targets": [{"code": "2308", "name": "台達電", "quality_metrics": {}, "supply_chain": {}}]},
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, "_llm_state.json")
+
+            # 1. Missing API key returns cleanly without network
+            no_key = TwLLMAnalyst(api_key="", state_path=state_path)
+            res_empty = no_key.analyze(sample_pipeline, industry="半導體")
+            self.assertFalse(res_empty["ok"])
+            self.assertIn("GEMINI_API_KEY", res_empty["error"])
+
+            # 2. Successful call -> cached hit -> cooldown block -> daily limit block
+            analyst = TwLLMAnalyst(api_key="dummy-key", state_path=state_path)
+            analyst.daily_limit = 2
+            analyst.min_interval_sec = 300
+
+            mock_resp = MagicMock(
+                ok=True,
+                json=lambda: {"candidates": [{"content": {"parts": [{"text": "完整分析報告"}]}}]},
+            )
+            with patch("tw_stock.llm_analyst.requests.post", return_value=mock_resp) as post_mock:
+                res1 = analyst.analyze(sample_pipeline, industry="半導體", use_cache=True)
+                self.assertTrue(res1["ok"])
+                self.assertFalse(res1["cached"])
+                self.assertEqual(post_mock.call_count, 1)
+
+                # Cache hit does not call API again and bypasses cooldown
+                res_cached = analyst.analyze(sample_pipeline, industry="半導體", use_cache=True)
+                self.assertTrue(res_cached["ok"])
+                self.assertTrue(res_cached["cached"])
+                self.assertEqual(post_mock.call_count, 1)
+
+                # Forced uncached call inside cooldown window is blocked
+                res_cd = analyst.analyze(sample_pipeline, industry="半導體", use_cache=False)
+                self.assertFalse(res_cd["ok"])
+                self.assertIn("冷卻", res_cd["error"])
+                self.assertEqual(post_mock.call_count, 1)
+
+                # Simulate cooldown elapsed & reach daily limit (count=2)
+                st = analyst._load_state()
+                st["last_call_ts"] = 1.0
+                analyst._save_state(st)
+                res2 = analyst.analyze(sample_pipeline, industry="半導體", use_cache=False)
+                self.assertTrue(res2["ok"])
+                self.assertEqual(post_mock.call_count, 2)
+
+                st = analyst._load_state()
+                st["last_call_ts"] = 1.0
+                analyst._save_state(st)
+                res_limit = analyst.analyze(sample_pipeline, industry="半導體", use_cache=False)
+                self.assertFalse(res_limit["ok"])
+                self.assertIn("上限", res_limit["error"])
+                self.assertEqual(post_mock.call_count, 2)
 
 
 if __name__ == "__main__":
