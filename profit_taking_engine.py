@@ -40,6 +40,14 @@ def _currency_prefix(symbol: str) -> str:
     return "NT$" if is_tw_symbol(symbol) else "$"
 
 
+def _is_tw_trading_hours(now_tw: Optional[pd.Timestamp] = None) -> bool:
+    ts = now_tw or pd.Timestamp.now(tz="Asia/Taipei")
+    if ts.weekday() >= 5:
+        return False
+    mins = ts.hour * 60 + ts.minute
+    return (9 * 60) <= mins < (13 * 60 + 30)
+
+
 def _tw_intraday_volume_scale(now_tw: Optional[pd.Timestamp] = None) -> Optional[float]:
     """
     Return volume projection multiplier (270 / elapsed_minutes) during TW intraday (09:00-13:30).
@@ -452,7 +460,7 @@ class ProfitTakingEngine(BaseEngine):
             pbar.set_postfix_str(symbol)
             try:
                 tw_sym = is_tw_symbol(symbol)
-                intraday_tw = bool(tw_sym and use_realtime_tw)
+                intraday_tw = bool(tw_sym and use_realtime_tw and _is_tw_trading_hours())
                 ohlcv = self._load_ohlcv(
                     symbol, auto_fetch=True, use_realtime_tw=use_realtime_tw
                 )
@@ -589,42 +597,51 @@ class ProfitTakingEngine(BaseEngine):
                     f"{cur}{a['entry']:.2f}→{cur}{a['price']:.2f} ({a['pnl_pct']*100:+.1f}%){shares_str}\n"
                     f"  _{details}_"
                 )
-            return "\n\n".join(lines)
+            return "\n".join(lines)
 
+        sections = []
         if take_profit_alerts:
-            self.send_discord(
-                f"{prefix} 💰 明確獲利了結提醒", _format_pos_lines(take_profit_alerts, "💰"), color=0xE67E22
-            )
-
+            sections.append(f"**💰 明確獲利了結**\n{_format_pos_lines(take_profit_alerts, '💰')}")
         if trim_profit_alerts:
-            self.send_discord(
-                f"{prefix} 🔥 過熱分批減碼提醒", _format_pos_lines(trim_profit_alerts, "🔥"), color=0xF39C12
-            )
-
+            sections.append(f"**🔥 過熱分批減碼**\n{_format_pos_lines(trim_profit_alerts, '🔥')}")
         if defense_alerts:
-            self.send_discord(
-                f"{prefix} 🛡️ 防守停損提醒", _format_pos_lines(defense_alerts, "🛡️"), color=0xE74C3C
-            )
-
+            sections.append(f"**🛡️ 防守停損提醒**\n{_format_pos_lines(defense_alerts, '🛡️')}")
         if add_position_alerts:
-            self.send_discord(
-                f"{prefix} ➕ 加倉機會提醒", _format_pos_lines(add_position_alerts, "➕"), color=0x3498DB
-            )
-
+            sections.append(f"**➕ 加倉機會**\n{_format_pos_lines(add_position_alerts, '➕')}")
         if reentry_alerts:
             reentry_alerts.sort(key=lambda x: x["score"], reverse=True)
-            lines = []
+            r_lines = []
             for a in reentry_alerts:
                 cur = _currency_prefix(a["symbol"])
                 details = " + ".join(f"{n}({d})" for n, _, d in a["signals"])
-                lines.append(f"🔄 **{a['symbol']}** Score:{a['score']} | {cur}{a['price']:.2f}\n  _{details}_")
-            self.send_discord(f"{prefix} 🔄 重新入場提醒", "\n\n".join(lines), color=0x2ECC71)
+                r_lines.append(
+                    f"🔄 **{a['symbol']}** Score:{a['score']} | {cur}{a['price']:.2f}\n  _{details}_"
+                )
+            sections.append("**🔄 重新入場觀察**\n" + "\n".join(r_lines))
 
-        has_any = any(
-            [take_profit_alerts, trim_profit_alerts, defense_alerts, add_position_alerts, reentry_alerts]
-        )
-        if not quiet_if_empty or has_any:
-            self.send_discord(f"{prefix} 獲利策略", "\n\n掃描完成")
+        has_any = bool(sections)
+        if has_any or not quiet_if_empty:
+            today_str = pd.Timestamp.now(tz="Asia/Taipei").strftime("%Y-%m-%d")
+            title = f"{prefix} 📊 每日策略日報 ({today_str})"
+            if has_any:
+                body = "\n\n".join(sections)
+                if defense_alerts:
+                    color = 0xE74C3C
+                elif take_profit_alerts:
+                    color = 0xE67E22
+                elif trim_profit_alerts:
+                    color = 0xF39C12
+                elif add_position_alerts:
+                    color = 0x3498DB
+                else:
+                    color = 0x2ECC71
+            else:
+                body = (
+                    f"今日掃描 {len(held_symbols)} 檔持倉、{len(reentry_symbols)} 檔觀察名單，"
+                    "目前無觸發策略信號。"
+                )
+                color = 0x95A5A6
+            self.send_discord(title, body, color=color)
         logger.info("========== 掃描結束 ==========")
 
 

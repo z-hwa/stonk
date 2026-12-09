@@ -807,40 +807,47 @@ class LongTermEngine(BaseEngine):
         else:
             mkt_line = "📊 **大盤環境**: 抓取失敗"
 
-        # 買入提醒
-        if buy_alerts:
-            buy_alerts.sort(key=lambda x: x['score'], reverse=True)
-            lines = [mkt_line, ""]
-            for a in buy_alerts:
-                emoji = "🟢" if a['level'] == "STRONG BUY" else "🔵"
-                details = " + ".join(f"{n}({d})" for n, _, d in a['signals'])
-                lines.append(
-                    f"{emoji} **{a['symbol']}** [{a['level']}] "
-                    f"Score:{a['score']} | ${a['price']:.2f}\n"
-                    f"  _{details}_"
-                )
-            color = 0x2ecc71 if any(a['level'] == "STRONG BUY" for a in buy_alerts) else 0x3498db
-            self.send_discord("🌱 長期買進機會 (年尺度)", "\n".join(lines), color=color)
-
-        # 賣出提醒
+        # 合併成單一週報訊息發送，避免連續洗版
+        sections = [mkt_line]
         if sell_alerts:
             sell_alerts.sort(key=lambda x: x['score'], reverse=True)
-            lines = [mkt_line, ""]
+            s_lines = ["**🍂 長期賣出警訊 (年尺度)**"]
             for a in sell_alerts:
                 emoji = "🔴" if a['level'] == "STRONG SELL" else "🟠"
                 details = " + ".join(f"{n}({d})" for n, _, d in a['signals'])
-                lines.append(
+                s_lines.append(
                     f"{emoji} **{a['symbol']}** [{a['level']}] "
                     f"Score:{a['score']} | ${a['price']:.2f}\n"
                     f"  _{details}_"
                 )
-            color = 0xe74c3c if any(a['level'] == "STRONG SELL" for a in sell_alerts) else 0xe67e22
-            self.send_discord("🍂 長期賣出警訊 (年尺度)", "\n".join(lines), color=color)
+            sections.append("\n".join(s_lines))
+
+        if buy_alerts:
+            buy_alerts.sort(key=lambda x: x['score'], reverse=True)
+            b_lines = ["**🌱 長期買進機會 (年尺度)**"]
+            for a in buy_alerts:
+                emoji = "🟢" if a['level'] == "STRONG BUY" else "🔵"
+                details = " + ".join(f"{n}({d})" for n, _, d in a['signals'])
+                b_lines.append(
+                    f"{emoji} **{a['symbol']}** [{a['level']}] "
+                    f"Score:{a['score']} | ${a['price']:.2f}\n"
+                    f"  _{details}_"
+                )
+            sections.append("\n".join(b_lines))
 
         if not buy_alerts and not sell_alerts:
-            self.send_discord("📅 長期掃描完畢",
-                              f"{mkt_line}\n\n掃描 {scanned} 檔，目前無觸發信號。",
-                              color=0x95a5a6)
+            sections.append(f"掃描 {scanned} 檔，目前無觸發信號。")
+            color = 0x95a5a6
+        elif any(a['level'] == "STRONG SELL" for a in sell_alerts):
+            color = 0xe74c3c
+        elif sell_alerts:
+            color = 0xe67e22
+        elif any(a['level'] == "STRONG BUY" for a in buy_alerts):
+            color = 0x2ecc71
+        else:
+            color = 0x3498db
+
+        self.send_discord("📅 每週長期策略掃描 (年尺度)", "\n\n".join(sections), color=color)
 
         logger.info("========== 掃描結束 ==========")
 

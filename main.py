@@ -67,6 +67,23 @@ def daily_scan_job():
     pass
 
 
+def daily_combined_scan_job():
+    """每日一次整合掃描：同時檢查台股與美股（自選股 ∪ GCP 持倉），合併為單一推播"""
+    timing_list = get_timing_watchlist()
+    held = list(get_store().load().keys())
+    scan_list = sorted(set(timing_list) | set(held))
+    if not scan_list:
+        return
+    update_local_cache(symbols=scan_list)
+
+    pt_engine = ProfitTakingEngine(timing_list)
+    pt_engine.run_profit_scan(
+        market_filter=None,
+        use_realtime_tw=True,
+        quiet_if_empty=False,
+    )
+
+
 def timing_scan_job():
     """美股盤前交易時機掃描 + 獲利回收 (自選股 ∪ GCP 持倉，排除台股)"""
     timing_list = get_timing_watchlist()
@@ -118,71 +135,53 @@ def main():
     scheduler = BlockingScheduler(timezone=tw_tz)
     system_engine = StockEngine([])
 
-    # 1. 啟動通知
-    system_engine.send_discord(
-        "系統狀態",
-        "🚀 監控排程系統已啟動\n"
-        "模式：台股盤中/盤後止盈 + 美股獲利回收 + 長期掃描\n"
-        f"時區：UTC+8 | 時間：`{datetime.now(tw_tz).strftime('%Y-%m-%d %H:%M:%S')}`",
-        color=0x3498DB,
-    )
+    scan_hour = int(os.getenv("DAILY_SCAN_HOUR", "14"))
+    scan_minute = int(os.getenv("DAILY_SCAN_MINUTE", "0"))
+    notify_startup = os.getenv("NOTIFY_ON_STARTUP", "false").strip().lower() in ("1", "true", "yes")
 
-    # 2. 啟動時執行一次美股與台股掃描
-    _run_safely("timing_scan_startup", timing_scan_job, system_engine)
-    _run_safely(
-        "tw_timing_scan_startup",
-        lambda: tw_timing_scan_job(use_realtime=True, quiet_if_empty=False),
-        system_engine,
+    # 1. 啟動記錄（預設不發 Discord 避免重啟洗版；如需通知可設 NOTIFY_ON_STARTUP=true）
+    logger.info(
+        f"監控排程系統已啟動 | 每日整合掃描 週一~五 {scan_hour:02d}:{scan_minute:02d} UTC+8 | "
+        "長期掃描 週日 22:00 UTC+8"
     )
-
-    # 3. 台股盤中 + 盤後止盈掃描 (週一至五 10:30, 12:30 盤中即時；13:45 收盤確認)
-    for hour, minute, rt, quiet, jid in (
-        (10, 30, True, True, "tw_scan_1030"),
-        (12, 30, True, True, "tw_scan_1230"),
-        (13, 45, False, False, "tw_scan_1345"),
-    ):
-        scheduler.add_job(
-            lambda _rt=rt, _q=quiet, _jid=jid: _run_safely(
-                _jid, lambda: tw_timing_scan_job(use_realtime=_rt, quiet_if_empty=_q), system_engine
-            ),
-            CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute, second=0, timezone=tw_tz),
-            id=jid,
+    if notify_startup:
+        system_engine.send_discord(
+            "系統狀態",
+            "🚀 監控排程系統已啟動\n"
+            f"模式：每日一次台美股整合日報（平日 {scan_hour:02d}:{scan_minute:02d}）+ 週日長期掃描\n"
+            f"時區：UTC+8 | 時間：`{datetime.now(tw_tz).strftime('%Y-%m-%d %H:%M:%S')}`",
+            color=0x3498DB,
         )
 
-    # 4. 美股盤前獲利回收掃描 (週一至五 22:00 UTC+8)
+    # 2. 每日一次台美股整合掃描（預設週一至五 14:00 UTC+8，台股與前夜美股皆已收盤）
     scheduler.add_job(
-        lambda: _run_safely("timing_scan_job", timing_scan_job, system_engine),
-        CronTrigger(day_of_week="mon-fri", hour=22, minute=0, second=0, timezone=tw_tz),
-        id="timing_scan_job",
+        lambda: _run_safely("daily_combined_scan_job", daily_combined_scan_job, system_engine),
+        CronTrigger(
+            day_of_week="mon-fri",
+            hour=scan_hour,
+            minute=scan_minute,
+            second=0,
+            timezone=tw_tz,
+        ),
+        id="daily_combined_scan_job",
     )
 
-    # 5. 長期 (年尺度) 掃描 (每週日 22:00 UTC+8)
+    # 3. 長期 (年尺度) 掃描 (每週日 22:00 UTC+8)
     scheduler.add_job(
         lambda: _run_safely("long_term_scan_job", long_term_scan_job, system_engine),
         CronTrigger(day_of_week="sun", hour=22, minute=0, second=0, timezone=tw_tz),
         id="long_term_scan_job",
     )
 
-    # 6. 心跳通知 (每 12 小時)
-    def _heartbeat():
-        system_engine.send_discord(
-            "系統心跳",
-            f"💓 系統正常運行中\n時間：`{datetime.now(tw_tz).strftime('%Y-%m-%d %H:%M:%S')}`",
-            0x2ECC71,
-        )
-
-    _heartbeat()
-    scheduler.add_job(_heartbeat, "interval", hours=12, id="heartbeat_job")
-
     print("排程器運行中... (UTC+8)")
-    print("  台股平日 10:30/12:30/13:45 | 美股平日 22:00 | 週日 22:00 長期 | 每 12h 心跳")
+    print(f"  台美股每日整合日報 平日 {scan_hour:02d}:{scan_minute:02d} | 週日 22:00 長期掃描")
     bot_thread = start_discord_bot_in_background()
     if bot_thread is not None:
         print("  🤖 Discord Bot 指令監聽已啟動")
     try:
         scheduler.start()
     except (KeyboardInterrupt, SystemExit):
-        system_engine.send_discord("系統關閉", "⚠️ 監控系統已停止運行。", color=0xE74C3C)
+        logger.info("監控系統已停止運行")
         print("系統關閉")
 
 

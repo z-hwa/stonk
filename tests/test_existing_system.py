@@ -221,6 +221,18 @@ class TestEnginesWithMarketDeps(unittest.TestCase):
         self.assertIn("連2日跌破MA50", break_names)
         self.assertIn("跌破年線", break_names)
 
+        # Consolidated single-message scan notification (never sends multiple pings per scan)
+        with patch.object(engine.positions_store, "load", return_value={"2308.TW": {"entry_price": 150.0, "entry_date": str(df_break.index[-10].date())}}), \
+             patch.object(engine, "_load_ohlcv", side_effect=lambda sym, **kw: engine._extract_ohlcv(df_break) if sym == "2308.TW" else ohlcv), \
+             patch.object(engine, "evaluate_reentry", return_value=[("RSI冷卻", 2, "RSI=45"), ("長期多頭", 2, "MA50>MA250")]), \
+             patch.object(engine, "send_discord") as mock_send:
+            engine.run_profit_scan(market_filter=None, use_realtime_tw=False, quiet_if_empty=False)
+            self.assertEqual(mock_send.call_count, 1)
+            sent_body = mock_send.call_args[0][1]
+            self.assertIn("防守停損提醒", sent_body)
+            self.assertIn("加倉機會", sent_body)
+            self.assertIn("重新入場觀察", sent_body)
+
     def test_long_term_growth_metrics(self):
         from long_term_engine import LongTermEngine
 
