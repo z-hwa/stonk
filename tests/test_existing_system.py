@@ -222,7 +222,8 @@ class TestEnginesWithMarketDeps(unittest.TestCase):
         self.assertIn("跌破年線", break_names)
 
         # Consolidated single-message scan notification (never sends multiple pings per scan)
-        with patch.object(engine.positions_store, "load", return_value={"2308.TW": {"entry_price": 150.0, "entry_date": str(df_break.index[-10].date())}}), \
+        with patch("profit_taking_engine._ensure_file_handler"), \
+             patch.object(engine.positions_store, "load", return_value={"2308.TW": {"entry_price": 150.0, "entry_date": str(df_break.index[-10].date())}}), \
              patch.object(engine, "_load_ohlcv", side_effect=lambda sym, **kw: engine._extract_ohlcv(df_break) if sym == "2308.TW" else ohlcv), \
              patch.object(engine, "evaluate_reentry", return_value=[("RSI冷卻", 2, "RSI=45"), ("長期多頭", 2, "MA50>MA250")]), \
              patch.object(engine, "send_discord") as mock_send:
